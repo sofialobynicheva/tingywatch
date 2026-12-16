@@ -1,0 +1,8 @@
+Lora:
+  Module: RF95
+  CS: 17
+  IRQ: 23
+  Reset: 22
+  spidev: spidev1.0
+General:
+  MACAddressSource: wlan0
