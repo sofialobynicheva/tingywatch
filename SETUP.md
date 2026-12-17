@@ -1,0 +1,78 @@
+# TingyWatch — rebuild from a blank SD card
+
+## 1. Flash
+Raspberry Pi Imager → Raspberry Pi OS Lite (64-bit, Debian 13).
+Hostname `tingywatch`, user `sofialoby`, enable SSH, WiFi country US.
+
+## 2. Packages
+```
+sudo apt update && sudo apt full-upgrade -y
+sudo apt install -y git i2c-tools nmap python3-venv python3-pip python3-spidev python3-gpiozero python3-picamera2 python3-numpy python3-pil python3-meshtastic
+```
+
+## 3. Interfaces
+`sudo raspi-config` → Interface Options: SPI on, I2C on,
+Serial port: login shell NO, serial hardware YES.
+
+## 4. /boot/firmware/config.txt (add at the end)
+```
+dtoverlay=spi1-1cs
+dtoverlay=disable-bt
+```
+Make sure `dtoverlay=vc4-kms-v3d` is still there.
+
+## 5. Free the serial port for the GPS (/dev/ttyAMA0, pins 8/10)
+```
+sudo cp /boot/firmware/cmdline.txt /boot/firmware/cmdline.txt.bak
+sudo sed -i -E 's/console=(serial0|ttyAMA0)[^ ]* ?//' /boot/firmware/cmdline.txt
+sudo systemctl mask serial-getty@ttyAMA0.service
+echo 'KERNEL=="ttyAMA0", GROUP="dialout", MODE="0660"' | sudo tee /etc/udev/rules.d/99-tingywatch-serial.rules
+sudo reboot
+```
+Check: `cat /proc/consoles` → only tty1. `ls -l /dev/ttyAMA0` → root dialout.
+
+## 6. Repo + Python
+Make an SSH key (`ssh-keygen -t ed25519`), add `~/.ssh/id_ed25519.pub` to GitHub, then:
+```
+git clone git@github.com:sofialobynicheva/tingywatch.git && cd tingywatch
+python3 -m venv --system-site-packages venv
+venv/bin/pip install adafruit-blinka adafruit-circuitpython-bme280 adafruit-circuitpython-lsm303-accel adafruit-circuitpython-lis2mdl adafruit-circuitpython-gps
+```
+
+## 7. meshtasticd
+```
+echo 'deb http://download.opensuse.org/repositories/network:/Meshtastic:/beta/Debian_13/ /' | sudo tee /etc/apt/sources.list.d/network:Meshtastic:beta.list
+curl -fsSL https://download.opensuse.org/repositories/network:Meshtastic:beta/Debian_13/Release.key | gpg --dearmor | sudo tee /etc/apt/trusted.gpg.d/network_Meshtastic_beta.gpg > /dev/null
+sudo apt update && sudo apt install -y meshtasticd
+sudo cp ~/tingywatch/lora-tingywatch.yaml /etc/meshtasticd/config.d/
+sudo systemctl enable meshtasticd && sudo systemctl reset-failed meshtasticd; sudo systemctl restart meshtasticd
+python3 -m meshtastic --host localhost --set lora.region US
+python3 -m meshtastic --host localhost --set-owner "TingyWatch" --set-owner-short "TW"
+python3 -m meshtastic --host localhost --set position.gps_mode ENABLED
+```
+Private channel: the URL is a secret and is NOT in this repo.
+Get it from your saved copy, or from Heltec A:
+`python3 -m meshtastic --host <heltec-ip> --info | grep "Primary channel URL"`
+then `python3 -m meshtastic --host localhost --seturl "<url>"`.
+Node ID stays !9eaeebf5 (it comes from the WiFi chip's MAC).
+
+## 8. Wiring (Pi header pin numbers)
+- Display (SPI0): VCC 1, GND 6, DIN 19, CLK 23, CS 24, DC 22, RST 13, BL 33
+- Joystick: COM 30, UP 29, DWN 31, LFT 32, RHT 37, MID 18
+- RFM95W radio (SPI1): VIN 4 (5V), GND 20, SCK 40, MISO 35, MOSI 38, CS 11, RST 15, G0 16. 78 mm wire on ANT.
+- I2C chain: BME280 VIN 17, GND 9, SDI 3, SCK 5 → STEMMA → LSM303AGR → PA1010D GPS
+- GPS serial: TXO → 10, RXI → 8
+
+## 9. Health checks
+- `ls /dev/spidev*` → spidev0.0 and spidev1.0
+- `venv/bin/python radio_test.py` → RegVersion 0x12
+- `i2cdetect -y 1` → 10, 19, 1e, 77
+- `i2cget -y 1 0x77 0xD0` → 0x60
+- `sudo journalctl -u meshtasticd -b | grep -i -E "rf95|gps"` → RF95 init success, no "No GNSS Module"
+
+## Problems we hit
+- `start-limit-hit` → `sudo systemctl reset-failed meshtasticd`
+- "Blank MAC Address" → `General: MACAddressSource: wlan0` (already in the yaml)
+- "caught missed RX_DONE", nothing transmitted → G0 wire (pin 16)
+- `Input/output error` on every command → SD card not fully seated
+- Serial "Permission denied" / "No GNSS Module" → login console on ttyAMA0 (step 5)
