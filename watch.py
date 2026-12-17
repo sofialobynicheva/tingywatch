@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # TingyWatch app: background threads collect data, the main loop draws the current screen.
-import math, os, threading, time
+import math, os, subprocess, threading, time
 from collections import deque
 from PIL import Image, ImageDraw, ImageFont
 from gpiozero import Button
@@ -257,7 +257,7 @@ def press(btn):
     redraw.set()
 
 btns = []
-for pin, name in {5: "up", 6: "down", 12: "left", 26: "right", 24: "mid"}.items():
+for pin, name in {5: "up", 6: "down", 12: "left", 26: "right"}.items():
     b = Button(pin, bounce_time=0.05)
     if name == "left":
         b.when_pressed = lambda: move(-1)
@@ -266,6 +266,29 @@ for pin, name in {5: "up", 6: "down", 12: "left", 26: "right", 24: "mid"}.items(
     else:
         b.when_pressed = lambda n=name: press(n)
     btns.append(b)
+
+# MID: short press = this screen's action, hold 3 s = safe shutdown
+shutting_down = False
+mid_was_held = False
+mid = Button(24, bounce_time=0.05, hold_time=3)
+
+def mid_held():
+    global mid_was_held, shutting_down
+    mid_was_held = True
+    shutting_down = True
+    redraw.set()
+    time.sleep(1.5)                   # let the main loop draw the goodbye screen
+    subprocess.run(["sudo", "shutdown", "-h", "now"])
+
+def mid_released():
+    global mid_was_held
+    if mid_was_held:
+        mid_was_held = False
+    else:
+        press("mid")
+
+mid.when_held = mid_held
+mid.when_released = mid_released
 
 # ---------- main loop ----------
 display.init()
@@ -279,6 +302,13 @@ try:
             if isinstance(screens[current], Messages):
                 state["unread"] = 0
             snapshot = dict(state)
+        if shutting_down:
+            d.text((W // 2, 90), "shutting down...", font=MED, fill=WARN, anchor="ma")
+            d.text((W // 2, 130), "wait 15 s before unplugging", font=SMALL, fill=DIM, anchor="ma")
+            display.show(img)
+            redraw.wait(1)
+            redraw.clear()
+            continue
         screens[current].draw(d, snapshot)
         if time.monotonic() < toast["until"]:            # feedback popup
             d.rounded_rectangle((30, 194, W - 30, 224), radius=10, fill=(45, 45, 45))
