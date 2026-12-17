@@ -6,3 +6,5 @@ Lora:
   spidev: spidev1.0
 General:
   MACAddressSource: wlan0
+GPS:
+  SerialPath: /dev/ttyAMA0
