@@ -1,40 +1,37 @@
 #!/usr/bin/env python3
-# TingyWatch app: background threads collect data, the main loop draws the current screen.
-import math, os, re, subprocess, sys, threading, time
+# TingyWatch app: background threads collect data, the main loop draws the top screen.
+#
+# Screens sit on a stack, like pages you open on top of each other:
+#   Face -> Grid -> an app -> its sub-screens (thread, reply picker)
+# MID opens something new (push), LEFT goes back one (pop). Drawing is all in ui.py.
+import itertools, math, os, re, socket, subprocess, sys, threading, time
 from collections import deque
 from html.parser import HTMLParser
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
 from gpiozero import Button
-import display
+import display, ui
 
 # Under systemd, stdout is a pipe, so Python buffers prints in 8 KB blocks and log lines
 # show up minutes late (or never). Line buffering sends each line to the journal right away.
 sys.stdout.reconfigure(line_buffering=True)
 from texmath import tex_to_text
 
-W, H = 320, 240
-FG, DIM, ACCENT, WARN = (255, 255, 255), (130, 130, 130), (80, 220, 170), (255, 160, 40)
+W, H = ui.W, ui.H
 REPLIES = ["OK", "On my way", "Where are you?", "Need help", "All good"]
 HIST_FILE = os.path.expanduser("~/tingywatch/data/pressure.csv")
-
-def font(size):
-    try:
-        return ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", size)
-    except OSError:
-        return ImageFont.load_default(size=size)
-
-BIG, MED, SMALL = font(64), font(26), font(18)
-TINY = font(14)
+IDLE_SECS = 60                  # no input this long: go back to the face
 
 # ---------- shared state: threads write it, screens read it ----------
+# Conversations: "mesh" is the private channel, "claude" is pings from the Mac (ntfy).
+# Each message is (hh:mm, sender, text); sender "me" = sent from the watch.
 state = {"temp": None, "hum": None, "pres": None, "heading": None, "trend": None,
-         "fix": False, "sats": 0, "lat": None, "lon": None,
-         "msgs": [], "unread": 0, "mesh": "connecting"}
+         "fix": False, "sats": 0, "lat": None, "lon": None, "mesh": "connecting", "batt": None,
+         "convos": {"mesh": {"name": "#tingy", "msgs": (), "unread": 0, "seq": 0, "read_only": False},
+                    "claude": {"name": "Claude", "msgs": (), "unread": 0, "seq": 0, "read_only": True}}}
 lock = threading.Lock()
 redraw = threading.Event()      # set this to wake the main loop immediately
 iface = None
 toast = {"text": "", "until": 0.0}
-
 banner = {"title": "", "text": "", "until": 0.0}
 
 def show_toast(text):
@@ -48,6 +45,24 @@ def show_banner(title, text, secs=6):
 def buzz(pattern=(0.15, 0.1, 0.15)):
     """Vibration motor goes here once it's wired (on, off, on... in seconds)."""
     pass
+
+msg_seq = itertools.count(1)
+
+def add_msg(convo, sender, text, unread=True):
+    """Append a message. Builds new dicts/tuples instead of changing the old ones, so a
+    snapshot the main loop is drawing from can never change under it."""
+    with lock:
+        c = dict(state["convos"][convo])
+        c["msgs"] = (c["msgs"] + ((time.strftime("%H:%M"), sender, text),))[-30:]
+        c["unread"] += unread
+        c["seq"] = next(msg_seq)                 # order across conversations (hh:mm ties)
+        state["convos"] = dict(state["convos"], **{convo: c})
+    redraw.set()
+
+def mark_read(convo):
+    with lock:
+        if state["convos"][convo]["unread"]:
+            state["convos"] = dict(state["convos"], **{convo: dict(state["convos"][convo], unread=0)})
 
 # ---------- pressure history -> 3-hour trend ----------
 history = deque()
@@ -83,21 +98,6 @@ def trend_3h():
     if hours < 0.5:
         return None
     return (now_p - old_p) * 3 / hours
-
-def trend_words(rate):
-    if rate is None:
-        return "collecting data..."
-    a = abs(rate)
-    if a < 0.1:
-        return "steady"
-    way = "rising" if rate > 0 else "falling"
-    if a < 1.6:
-        return f"{way} slowly"
-    if a < 3.6:
-        return way
-    if a < 6.0:
-        return f"{way} quickly"
-    return f"{way} very rapidly"
 
 def storm(rate):
     return rate is not None and rate <= -3.6
@@ -156,13 +156,6 @@ def bearing(lat1, lon1, lat2, lon2):
 
 def fmt_dist(m):
     return f"{m:.0f} m" if m < 1000 else f"{m / 1000:.2f} km"
-
-def draw_arrow(d, cx, cy, r, angle):
-    """Arrow pointing `angle` degrees clockwise from straight up."""
-    a = math.radians(angle)
-    def pt(dx, dy):                   # rotate (dx, dy); screen y points down
-        return (cx + dx * math.cos(a) - dy * math.sin(a), cy + dx * math.sin(a) + dy * math.cos(a))
-    d.polygon([pt(0, -r), pt(r * 0.5, r * 0.6), pt(0, r * 0.3), pt(-r * 0.5, r * 0.6)], fill=ACCENT)
 
 # ---------- background threads ----------
 def sensor_thread():
@@ -225,11 +218,11 @@ def mesh_thread():
     def on_text(packet, interface):
         sender = packet.get("fromId", "?")
         user = interface.nodes.get(sender, {}).get("user", {})
+        name = user.get("shortName", sender)
         text = packet.get("decoded", {}).get("text", "")
-        with lock:
-            state["msgs"] = (state["msgs"] + [(user.get("shortName", sender), text)])[-20:]
-            state["unread"] += 1
-        redraw.set()
+        add_msg("mesh", name, text)
+        show_banner(name, text)
+        buzz()
 
     def on_lost(interface):
         lost.set()
@@ -278,9 +271,7 @@ def ntfy_thread():
                     last_id = ev.get("id", last_id)
                     sender = ev.get("title") or "Claude"
                     text = ev.get("message", "")
-                    with lock:
-                        state["msgs"] = (state["msgs"] + [(sender, text)])[-20:]
-                        state["unread"] += 1
+                    add_msg("claude", sender, text)
                     show_banner(sender, text)
                     buzz()
         except Exception as e:
@@ -288,137 +279,200 @@ def ntfy_thread():
         time.sleep(wait)
         wait = min(wait * 2, 60)                      # 2, 4, 8 ... 60 s between retries
 
-# ---------- screens ----------
-def header(d, title):
-    d.text((10, 8), title, font=SMALL, fill=ACCENT)
-    d.text((W - 10, 8), time.strftime("%H:%M"), font=SMALL, fill=DIM, anchor="ra")
+# ---------- screen stack ----------
+# Every screen has draw(img, d, s) and press(btn). press returns True if it used the
+# button; an unused LEFT means "back", so the stack pops.
+stack = []
 
-def footer(d, hint):
-    d.text((W // 2, 205), hint, font=SMALL, fill=DIM, anchor="ma")
+def push(screen):
+    stack.append(screen)
 
-class Home:
-    def draw(self, d, s):
-        d.text((W // 2, 20), time.strftime("%H:%M"), font=BIG, fill=FG, anchor="ma")
-        if storm(s["trend"]):
-            d.text((W // 2, 95), "STORM WARNING", font=MED, fill=WARN, anchor="ma")
-        else:
-            d.text((W // 2, 95), time.strftime("%a %b %d"), font=MED, fill=DIM, anchor="ma")
-        temp = "--" if s["temp"] is None else f"{s['temp'] * 9 / 5 + 32:.0f}°F"
-        d.text((20, 145), temp, font=MED, fill=FG)
-        d.text((W - 20, 145), f"{s['unread']} new", font=MED,
-               fill=ACCENT if s["unread"] else DIM, anchor="ra")
-        d.text((20, 190), f"mesh: {s['mesh']}", font=SMALL, fill=DIM)
-        d.text((W - 20, 190), "batt --%", font=SMALL, fill=DIM, anchor="ra")
-    def press(self, btn): pass
+def pop():
+    if len(stack) > 1:
+        stack.pop()
 
-class Messages:
-    sel = 0
-    def draw(self, d, s):
-        header(d, "Messages")
-        msgs = s["msgs"][-3:]
-        if not msgs:
-            d.text((W // 2, 80), "no messages yet", font=MED, fill=DIM, anchor="ma")
-        for i, (sender, text) in enumerate(msgs):
-            y = 36 + i * 42
-            d.text((10, y), sender, font=SMALL, fill=ACCENT)
-            d.text((10, y + 20), text[:30], font=SMALL, fill=FG)
-        d.text((W // 2, 166), f"reply: {REPLIES[self.sel]}", font=MED, fill=ACCENT, anchor="ma")
-        footer(d, "UP/DOWN pick, MID send")
-    def press(self, btn):
-        if btn == "up":
-            self.sel = (self.sel - 1) % len(REPLIES)
-        elif btn == "down":
-            self.sel = (self.sel + 1) % len(REPLIES)
-        elif btn == "mid":
-            text = REPLIES[self.sel]
-            if not iface:
-                show_toast("mesh offline")
-                return
-            try:
-                iface.sendText(text)
-                with lock:
-                    state["msgs"] = (state["msgs"] + [("me", text)])[-20:]
-                show_toast(f"sent: {text}")
-            except Exception as e:
-                print("send error:", e)
-                show_toast("send failed")
+def newest_unread(s):
+    """(convo id, sender, text) of the newest unread message, or None."""
+    best = None
+    for cid, c in s["convos"].items():
+        if c["unread"] and c["msgs"] and (best is None or c["seq"] > best[0]):
+            best = (c["seq"], cid) + c["msgs"][-1][1:]
+    return best and best[1:]
 
-class Nav:
-    def __init__(self):
-        self.show_coords = False
-        self.wp = load_floats(WP_FILE, 2)      # saved spot [lat, lon], or None
-
-    def draw(self, d, s):
-        hd = s["heading"]
-        if mag_cal["on"]:
-            header(d, "Compass calibration")
-            d.text((W // 2, 70), "turn the watch slowly", font=MED, fill=FG, anchor="ma")
-            d.text((W // 2, 105), "in every direction (figure 8)", font=SMALL, fill=DIM, anchor="ma")
-            footer(d, "UP when done")
-            return
-        header(d, "Navigation")
-        if self.wp and s["fix"] and hd is not None:
-            dist = haversine(s["lat"], s["lon"], *self.wp)
-            rel = bearing(s["lat"], s["lon"], *self.wp) - hd   # relative to where you're facing
-            draw_arrow(d, 90, 112, 60, rel)
-            d.text((175, 70), fmt_dist(dist), font=MED, fill=FG)
-            d.text((175, 105), "to saved spot", font=SMALL, fill=DIM)
-            d.text((175, 135), f"heading {hd:.0f}°", font=SMALL, fill=DIM)
-        else:
-            d.text((W // 2, 36), "--" if hd is None else f"{hd:.0f}°", font=BIG, fill=FG, anchor="ma")
-            if not s["fix"]:
-                gps = "GPS: no fix yet"
-            elif self.show_coords:
-                gps = f"{s['lat']:.5f}, {s['lon']:.5f}"
-            else:
-                gps = f"GPS fix, {s['sats']} sats (MID shows)"
-            d.text((W // 2, 115), gps, font=SMALL, fill=FG, anchor="ma")
-            d.text((W // 2, 145), "spot saved, waiting for fix" if self.wp else "no spot saved",
-                   font=SMALL, fill=DIM, anchor="ma")
-        footer(d, "DOWN save spot, UP calibrate")
-
+class Face:
+    def draw(self, img, d, s):
+        u = newest_unread(s)
+        ui.draw_face(img, d, dict(s, storm=storm(s["trend"])), now_playing=None,
+                     latest=u and (u[1], u[2]))
     def press(self, btn):
         if btn == "mid":
+            push(Grid())
+        elif btn == "right":                         # jump to the newest unread conversation
+            with lock:
+                u = newest_unread(state)
+            if u:
+                push(Conversations(select=u[0]))
+                push(Thread(u[0]))
+        return btn != "left"
+
+class Grid:
+    def __init__(self):
+        self.sel = 0
+    def draw(self, img, d, s):
+        ui.draw_grid(img, d, dict(s, unread=sum(c["unread"] for c in s["convos"].values())), self.sel)
+    def press(self, btn):
+        r, c = divmod(self.sel, 2)
+        if btn == "left":
+            if c == 0:
+                return False                         # left column: back to the face
+            c = 0
+        elif btn == "right":
+            c = 1
+        elif btn == "up":
+            r = 0
+        elif btn == "down":
+            r = 1
+        elif btn == "mid":
+            push([Conversations, Music, Compass, Wiki][self.sel]())
+            return True
+        self.sel = r * 2 + c
+        return True
+
+class Conversations:
+    ORDER = ("mesh", "claude")
+    def __init__(self, select=None):
+        self.sel = self.ORDER.index(select) if select in self.ORDER else 0
+    def rows(self, s):
+        out = []
+        for cid in self.ORDER:
+            c = s["convos"][cid]
+            t, sender, text = c["msgs"][-1] if c["msgs"] else ("", "", "No messages yet")
+            last = text if not sender or cid == "claude" else f"{'You' if sender == 'me' else sender}: {text}"
+            out.append((c["name"], last, t, c["unread"] > 0, c["read_only"]))
+        return out
+    def draw(self, img, d, s):
+        ui.draw_conversations(img, d, self.rows(s), self.sel)
+    def press(self, btn):
+        if btn == "up":
+            self.sel = max(0, self.sel - 1)
+        elif btn == "down":
+            self.sel = min(len(self.ORDER) - 1, self.sel + 1)
+        elif btn == "mid":
+            push(Thread(self.ORDER[self.sel]))
+        return btn != "left"
+
+class Thread:
+    def __init__(self, cid):
+        self.cid, self.back = cid, 0                 # back = how many newest messages are scrolled off
+    def draw(self, img, d, s):
+        c = s["convos"][self.cid]
+        mark_read(self.cid)                          # you're looking at it
+        msgs = c["msgs"][:len(c["msgs"]) - self.back]
+        if not msgs:
+            ui.title(img, d, c["name"])
+            ui.txt(d, (W // 2, 104), "No messages yet", 16, "Medium", ui.GRAY, "m")
+            ui.hint(d, "◂ back" + ("" if c["read_only"] else "     MID send"))
+            return
+        ui.draw_thread(img, d, c["name"], msgs, c["read_only"])
+    def press(self, btn):
+        with lock:
+            c = state["convos"][self.cid]
+        if btn == "up":
+            self.back = min(max(0, len(c["msgs"]) - 1), self.back + 1)
+        elif btn == "down":
+            self.back = max(0, self.back - 1)
+        elif btn == "mid":
+            if c["read_only"]:
+                show_toast("read-only")
+            else:
+                push(ReplyPicker(self.cid))
+        return btn != "left"
+
+class ReplyPicker:
+    def __init__(self, cid):
+        self.cid, self.sel = cid, 0
+    def draw(self, img, d, s):
+        ui.draw_reply_picker(img, d, s["convos"][self.cid]["name"], REPLIES, self.sel)
+    def press(self, btn):
+        if btn == "up":
+            self.sel = max(0, self.sel - 1)
+        elif btn == "down":
+            self.sel = min(len(REPLIES) - 1, self.sel + 1)
+        elif btn == "mid":
+            self.send(REPLIES[self.sel])
+        return btn != "left"
+    def send(self, text):
+        # Only the mesh conversation can send. The Claude thread never gets here
+        # (Thread doesn't open a picker for it), and this check makes sure of it.
+        if self.cid != "mesh":
+            return
+        if not iface:
+            show_toast("Mesh offline")
+            return
+        try:
+            iface.sendText(text)
+            add_msg("mesh", "me", text, unread=False)
+            show_toast("Sent")
+            pop()                                    # back to the thread
+        except Exception as e:
+            print("send error:", e)
+            show_toast("Send failed")
+
+class Music:
+    """Empty until Bluetooth (step 6, Apple Media Service) gives it something to show."""
+    stays = True                                     # idle timeout leaves it open
+    def draw(self, img, d, s):
+        ui.draw_music(img, d)
+    def press(self, btn):
+        return btn != "left"
+
+class Compass:
+    @property
+    def stays(self):               # idle timeout mustn't leave calibration running
+        return mag_cal["on"]
+
+    def __init__(self):
+        self.show_coords = False
+        self.wp = load_floats(WP_FILE, 2)            # saved spot [lat, lon], or None
+
+    def draw(self, img, d, s):
+        dist = brg = None
+        if self.wp and s["fix"] and s["lat"] is not None:
+            dist = fmt_dist(haversine(s["lat"], s["lon"], *self.wp))
+            brg = bearing(s["lat"], s["lon"], *self.wp)
+        ui.draw_compass(img, d, s, wp_dist=dist, wp_brg=brg, show_coords=self.show_coords,
+                        calibrating=mag_cal["on"], wp_saved=bool(self.wp))
+
+    def press(self, btn):
+        if mag_cal["on"]:
+            if btn == "up":
+                self.finish_calibration()
+            elif btn == "left":                      # leave calibration without saving
+                mag_cal["on"] = False
+                show_toast("Calibration cancelled")
+            return True
+        if btn == "mid":
             self.show_coords = not self.show_coords
-            show_toast("location shown" if self.show_coords else "location hidden")
         elif btn == "down":
             with lock:
                 fix, lat, lon = state["fix"], state["lat"], state["lon"]
             if not fix:
-                show_toast("need a GPS fix first")
-                return
-            self.wp = [lat, lon]
-            save_floats(WP_FILE, self.wp)
-            show_toast("spot saved")
-        elif btn == "up":
-            if not mag_cal["on"]:
-                mag_cal.update(on=True, lo=None, hi=None)
-                show_toast("calibrating...")
+                show_toast("Need a GPS fix first")
             else:
-                mag_cal["on"] = False
-                lo, hi = mag_cal["lo"], mag_cal["hi"]
-                if lo and hi:
-                    mag_cal["offset"] = [(a + b) / 2 for a, b in zip(lo, hi)]   # center of the sphere
-                    save_floats(CAL_FILE, mag_cal["offset"])
-                    show_toast("compass calibrated")
+                self.wp = [lat, lon]
+                save_floats(WP_FILE, self.wp)
+                show_toast("Spot saved")
+        elif btn == "up":
+            mag_cal.update(on=True, lo=None, hi=None)
+        return btn != "left"
 
-class Weather:
-    def draw(self, d, s):
-        header(d, "Weather")
-        if s["temp"] is None:
-            d.text((W // 2, 100), "reading sensors...", font=MED, fill=DIM, anchor="ma")
-            return
-        rate = s["trend"]
-        rows = [(f"{s['temp'] * 9 / 5 + 32:.1f}°F  ({s['temp']:.1f}°C)", MED, FG),
-                (f"humidity  {s['hum']:.0f}%", SMALL, FG),
-                (f"pressure  {s['pres']:.1f} hPa", SMALL, FG),
-                (f"3h trend  {trend_words(rate)}", SMALL, FG),
-                ("" if rate is None else f"({rate:+.1f} hPa per 3 h)", SMALL, DIM)]
-        for i, (text, f, color) in enumerate(rows):
-            d.text((20, 42 + i * 32), text, font=f, fill=color)
-        if storm(rate):
-            d.text((W // 2, 198), "STORM WARNING", font=MED, fill=WARN, anchor="ma")
-    def press(self, btn): pass
+    def finish_calibration(self):
+        mag_cal["on"] = False
+        lo, hi = mag_cal["lo"], mag_cal["hi"]
+        if lo and hi:
+            mag_cal["offset"] = [(a + b) / 2 for a, b in zip(lo, hi)]   # center of the sphere
+            save_floats(CAL_FILE, mag_cal["offset"])
+            show_toast("Compass calibrated")
 
 # ---------- offline Wikipedia ----------
 WIKI_FILE = os.path.expanduser("~/wiki/wikipedia_en_all_mini_2026-09.zim")
@@ -442,12 +496,16 @@ def load_topics():
 TOPICS = load_topics()
 
 class TextOnly(HTMLParser):
-    """Turns an article's HTML into plain text: keep paragraphs, drop tables/citations."""
-    SKIP = {"style", "script", "table", "sup", "figure", "head"}
-    BLOCK = {"p", "li", "h1", "h2", "h3", "h4", "br", "div"}
+    """Turns an article's HTML into plain text: keep paragraphs, drop tables/citations.
+    Section headings come out as lines starting with \\x01, which ui.wrap keeps whole."""
+    SKIP = {"style", "script", "table", "sup", "figure", "head", "h1"}   # h1 = the title, already in the header
+    BLOCK = {"p", "li", "h2", "h3", "h4", "br", "div"}
+    NOISE = {"hatnote", "shortdescription", "dablink"}   # "X redirects here", "For other uses..."
+    HEAD = {"h2", "h3", "h4"}
     def __init__(self):
         super().__init__()
         self.parts, self.skip = [], 0
+        self.divs = []               # per open <div>: is it a hatnote we're skipping?
         self.math_pending = False    # inside a formula wrapper that hasn't shown a <math> yet
     def formula(self, tex, block):
         text = tex_to_text(tex)
@@ -471,16 +529,24 @@ class TextOnly(HTMLParser):
                 self.formula(a.get("alt", ""), "block" in a.get("class", ""))
             self.math_pending = False
             return
+        if tag == "div":
+            noise = bool(self.NOISE & set((dict(attrs).get("class") or "").split()))
+            self.divs.append(noise)
+            self.skip += noise
         if tag in self.SKIP:
             self.skip += 1
         elif tag in self.BLOCK and not self.skip:
             self.parts.append("\n")
+            if tag in self.HEAD:
+                self.parts.append("\x01")
             if tag == "li":
                 self.parts.append("• ")
     def handle_endtag(self, tag):
         if tag == "math":
             self.skip = max(0, self.skip - 1)
             return
+        if tag == "div" and self.divs and self.divs.pop():
+            self.skip = max(0, self.skip - 1)
         if tag in self.SKIP and self.skip:
             self.skip -= 1
         elif tag in self.BLOCK and not self.skip:
@@ -489,31 +555,14 @@ class TextOnly(HTMLParser):
         if not self.skip:
             self.parts.append(data)
 
-INVISIBLE = dict.fromkeys(map(ord, "\u00ad\u200b\u200c\u200d\u2060\ufeff"))  # zero-width chars: DejaVu draws them as boxes
+INVISIBLE = dict.fromkeys(map(ord, "\u00ad\u200b\u200c\u200d\u2060\ufeff"))  # zero-width chars: fonts draw them as boxes
 
 def html_to_text(html):
     p = TextOnly()
     p.feed(html)
     text = "".join(p.parts).translate(INVISIBLE)
-    paras = [" ".join(chunk.split()) for chunk in text.split("\n")]
-    return "\n".join(x for x in paras if x)
-
-def wrap(text, fnt, width):
-    """Greedy word wrap by pixel width (proportional font: W is wider than i)."""
-    lines = []
-    for para in text.split("\n"):
-        line = ""
-        for word in para.split():
-            test = (line + " " + word).strip()
-            if fnt.getlength(test) <= width:
-                line = test
-            else:
-                if line:
-                    lines.append(line)
-                line = word
-        lines.append(line)
-        lines.append("")                      # blank line between paragraphs
-    return lines
+    paras = [" ".join(chunk.split()).replace("\x01 ", "\x01") for chunk in text.split("\n")]
+    return "\n".join(x for x in paras if x and x != "\x01")
 
 # ---------- typo fixing ("did you mean") ----------
 _vocab = None                     # word length -> set of known words
@@ -568,19 +617,26 @@ def correct_query(q):
 
 KEYS = [list("ABCDEFGHIJ"), list("KLMNOPQRST"), list("UVWXYZ0123"),
         ["4", "5", "6", "7", "8", "9", "spc", "del", "go", "esc"]]
+READER_LINES = 8                  # lines per screen in the reader
 
 class Wiki:
+    """One screen with its own levels: topics -> articles -> reading, and
+    topics -> keyboard -> results -> reading. LEFT goes up one level."""
     def __init__(self):
         self.zim = None
         self.mode = "topics"       # topics/articles/keyboard/results/reading
         self.sel, self.top = 0, 0
         self.topic, self.title, self.lines = None, "", []
-        self.query, self.kr, self.kc, self.results = "", 0, 0, []
-        self.back = "articles"     # where MID goes back to from an article
+        self.query, self.shown_query, self.kr, self.kc, self.results = "", "", 0, 0, []
+        self.back = "articles"     # where LEFT goes from an article
         self.loading = False
 
+    @property
+    def stays(self):               # idle timeout leaves an open article alone
+        return self.mode == "reading"
+
     def wants_lr(self):
-        return self.mode == "keyboard"   # keyboard takes over left/right
+        return self.mode == "keyboard"   # keyboard takes over left/right (and repeats them)
 
     def archive(self):
         if self.zim is None:
@@ -605,92 +661,63 @@ class Wiki:
 
     def items(self):
         if self.mode == "topics":
-            return list(TOPICS) + ["Search..."]
+            return list(TOPICS) + ["Search…"]
         if self.mode == "results":
-            return ["< back"] + [t for t, _ in self.results]
-        return ["< back"] + TOPICS[self.topic]
+            return [t for t, _ in self.results]
+        return TOPICS[self.topic]
 
     # ---------- drawing ----------
-    def draw(self, d, s):
+    def draw(self, img, d, s):
         if self.loading:
-            header(d, "Wiki")
-            d.text((W // 2, 100), "loading...", font=MED, fill=DIM, anchor="ma")
-            return
-        if self.mode == "reading":
-            header(d, self.title[:24])
-            for i, line in enumerate(self.lines[self.top:self.top + 8]):
-                d.text((10, 36 + i * 21), line, font=SMALL, fill=FG)
-            footer(d, "UP/DOWN scroll, MID back")
-            return
-        if self.mode == "keyboard":
-            self.draw_keyboard(d)
-            return
-        title = {"topics": "Wiki", "articles": self.topic,
-                 "results": "results: " + getattr(self, "shown_query", self.query)}[self.mode]
-        header(d, title[:26])
-        if self.mode == "results" and not self.results:
-            d.text((W // 2, 100), "no results", font=MED, fill=DIM, anchor="ma")
-        items = self.items()
-        start = max(0, self.sel - 5)
-        for i, name in enumerate(items[start:start + 7]):
-            idx, y = start + i, 36 + i * 24
-            if idx == self.sel:
-                d.rounded_rectangle((6, y - 2, W - 6, y + 21), radius=5, fill=(40, 40, 40))
-            d.text((14, y), name[:30], font=SMALL, fill=ACCENT if idx == self.sel else FG)
-        footer(d, "UP/DOWN pick, MID open")
-
-    def draw_keyboard(self, d):
-        header(d, "Search")
-        d.rounded_rectangle((10, 34, W - 10, 64), radius=6, outline=DIM)
-        d.text((18, 49), self.query[-24:] + "_", font=SMALL, fill=FG, anchor="lm")
-        kw, kh = (W - 20) / 10, 28
-        for r, row in enumerate(KEYS):
-            for c, key in enumerate(row):
-                x0, y0 = 10 + c * kw, 74 + r * kh
-                on = (r, c) == (self.kr, self.kc)
-                d.rounded_rectangle((x0 + 1, y0 + 1, x0 + kw - 1, y0 + kh - 1), radius=4,
-                                    fill=ACCENT if on else (35, 35, 35))
-                d.text((x0 + kw / 2, y0 + kh / 2), key, font=SMALL if len(key) == 1 else TINY,
-                       fill=(0, 0, 0) if on else FG, anchor="mm")
-        footer(d, "MID types the key, go = search")
+            ui.draw_wiki_list(img, d, "Wiki", [], 0, loading=True)
+        elif self.mode == "reading":
+            ui.draw_reader(img, d, self.title, self.lines, self.top, READER_LINES)
+        elif self.mode == "keyboard":
+            ui.draw_keyboard(img, d, self.query, KEYS, self.kr, self.kc)
+        else:
+            heading = {"topics": "Wiki", "articles": self.topic, "results": f"“{self.shown_query}”"}[self.mode]
+            ui.draw_wiki_list(img, d, heading, self.items(), self.sel, empty="No results")
 
     # ---------- buttons ----------
     def press(self, btn):
         if self.loading:
-            return
+            return True
         if self.mode == "reading":
             if btn == "up":
                 self.top = max(0, self.top - 6)
             elif btn == "down":
-                self.top = min(max(0, len(self.lines) - 8), self.top + 6)
-            elif btn == "mid":
+                self.top = min(max(0, len(self.lines) - READER_LINES), self.top + 6)
+            elif btn == "left":
                 self.mode = self.back
-            return
+            return True
         if self.mode == "keyboard":
             self.press_key(btn)
-            return
+            return True
         n = len(self.items())
-        if btn == "up":
+        if btn == "left":
+            if self.mode == "topics":
+                return False                         # leave the wiki
+            if self.mode == "results":
+                self.mode = "keyboard"
+            else:
+                self.mode, self.sel = "topics", list(TOPICS).index(self.topic)
+        elif btn == "up" and n:
             self.sel = (self.sel - 1) % n
-        elif btn == "down":
+        elif btn == "down" and n:
             self.sel = (self.sel + 1) % n
-        elif btn == "mid":
+        elif btn == "mid" and n:
             choice = self.items()[self.sel]
             if self.mode == "topics":
-                if choice == "Search...":
+                if choice == "Search…":
                     self.mode, self.kr, self.kc = "keyboard", 0, 0
                 else:
                     self.topic, self.mode, self.sel = choice, "articles", 0
-            elif self.sel == 0:                      # "< back"
-                if self.mode == "results":
-                    self.mode = "keyboard"
-                else:
-                    self.mode, self.sel = "topics", list(TOPICS).index(self.topic)
             elif self.mode == "results":
-                path = self.results[self.sel - 1][1]
+                path = self.results[self.sel][1]
                 self.open(lambda: self.archive().get_entry_by_path(path), back="results")
             else:
                 self.open(lambda: self.find(choice), back="articles")
+        return True
 
     def press_key(self, btn):
         if btn == "up":
@@ -716,7 +743,7 @@ class Wiki:
 
     def run_search(self):
         if not self.query.strip():
-            show_toast("type something first")
+            show_toast("Type something first")
             return
         self.loading = True
         redraw.set()
@@ -729,12 +756,12 @@ class Wiki:
                 seen = {p for _, p in better}
                 results = better + [r for r in results if r[1] not in seen]
                 self.shown_query = fixed
-                show_toast("did you mean: " + fixed)
+                show_toast("Did you mean: " + fixed)
             self.results = results[:20]
-            self.mode, self.sel = "results", (1 if self.results else 0)
+            self.mode, self.sel = "results", 0
         except Exception as e:
             print("search error:", e)
-            show_toast("search error")
+            show_toast("Search error")
         finally:
             self.loading = False
             redraw.set()
@@ -745,50 +772,53 @@ class Wiki:
         try:
             entry = get_entry()
             if entry is None:
-                show_toast("not found")
+                show_toast("Not found")
                 return
             while entry.is_redirect:          # e.g. "CPR" -> "Cardiopulmonary resuscitation"
                 entry = entry.get_redirect_entry()
             html = bytes(entry.get_item().content).decode("utf-8", "replace")
             self.title = entry.title
-            self.lines = wrap(html_to_text(html), SMALL, W - 20)
+            self.lines = ui.wrap(html_to_text(html), ui.font(15), W - 32)
             self.top, self.mode, self.back = 0, "reading", back
         except Exception as e:
             print("wiki error:", e)
-            show_toast("wiki error")
+            show_toast("Wiki error")
         finally:
             self.loading = False
             redraw.set()
 
-screens = [Home(), Messages(), Nav(), Weather(), Wiki()]
-current = 0
+# ---------- buttons ----------
+perf = {"press_t": 0.0, "lat": [], "t0": time.monotonic(), "cpu0": time.process_time(), "drawn": 0, "sent": 0,
+        "bytes": 0, "draw_ms": 0.0, "show_ms": 0.0, "worst_ms": 0.0}
+last_input = time.monotonic()
+booting = threading.Event()       # set while the self-test screen is up
+boot_skip = threading.Event()     # a button during the self-test
 
 def mark_press():
+    global last_input
+    last_input = time.monotonic()
     if not perf.get("press_t"):
         perf["press_t"] = time.perf_counter()     # the next frame sent will close this
 
-def move(step):
-    global current
-    mark_press()
-    current = (current + step) % len(screens)
-    redraw.set()
-
 def press(btn):
+    """Give the button to the top screen. An unused LEFT = back."""
     mark_press()
+    if booting.is_set():
+        boot_skip.set()
+        return
     try:
-        screens[current].press(btn)
+        used = stack[-1].press(btn)
+        if btn == "left" and not used:
+            pop()
     except Exception as e:
         print("button error:", e)
     redraw.set()
 
-def side(btn, step):
-    """Left/right go to the screen if it wants them (keyboard), otherwise switch screens.
-    Returns True if holding should keep repeating."""
-    if getattr(screens[current], "wants_lr", lambda: False)():
-        press(btn)
-        return True
-    move(step)
-    return False                      # don't fly through screens while holding
+def side(btn):
+    """Left/right. Returns True if holding should keep repeating: only on the keyboard,
+    so holding LEFT can't fly back through several screens."""
+    press(btn)
+    return bool(stack and getattr(stack[-1], "wants_lr", lambda: False)())
 
 def repeating(button, action, delay=0.4, rate=0.12):
     """Hold to repeat: one step now, then after `delay` s keep stepping every `rate` s."""
@@ -798,8 +828,7 @@ def repeating(button, action, delay=0.4, rate=0.12):
         t0 = time.monotonic()
         while button.is_pressed and time.monotonic() - t0 < delay:
             time.sleep(0.01)
-        while button.is_pressed:
-            action()
+        while button.is_pressed and action():
             time.sleep(rate)
     button.when_pressed = lambda: threading.Thread(target=run, daemon=True).start()
 
@@ -808,8 +837,8 @@ def repeating(button, action, delay=0.4, rate=0.12):
 btns = {pin: Button(pin, bounce_time=0.01) for pin in (5, 6, 12, 26)}
 repeating(btns[5], lambda: press("up") or True)
 repeating(btns[6], lambda: press("down") or True)
-repeating(btns[12], lambda: side("left", -1))
-repeating(btns[26], lambda: side("right", 1))
+repeating(btns[12], lambda: side("left"))
+repeating(btns[26], lambda: side("right"))
 
 # MID: short press = this screen's action, hold 3 s = safe shutdown
 shutting_down = False
@@ -823,17 +852,6 @@ def mid_pressed():
     mid_down_at = time.monotonic()
     mark_press()
     redraw.set()                      # show the press NOW, even though we act on release
-
-def draw_mid_feedback(d):
-    """While MID is down: a bar along the bottom that fills over the 3 s hold.
-    A tap shows a sliver of it, which says 'got it' right away."""
-    if not mid_down_at or shutting_down:
-        return
-    frac = min(1.0, (time.monotonic() - mid_down_at) / 3)
-    d.rectangle((0, H - 4, W, H - 1), fill=(40, 40, 40))
-    d.rectangle((0, H - 4, max(8, int(W * frac)), H - 1), fill=WARN if frac > 0.33 else ACCENT)
-    if frac > 0.33:
-        d.text((W // 2, H - 8), "keep holding to shut down", font=TINY, fill=WARN, anchor="mb")
 
 def mid_held():
     global mid_was_held, shutting_down
@@ -856,13 +874,114 @@ mid.when_pressed = mid_pressed
 mid.when_held = mid_held
 mid.when_released = mid_released
 
+# ---------- boot self-test ----------
+def i2c_reg(i2c, addr, reg):
+    """Read one register byte from an I2C chip (for WHO_AM_I / chip id checks)."""
+    buf = bytearray(1)
+    while not i2c.try_lock():
+        time.sleep(0.001)
+    try:
+        i2c.writeto_then_readfrom(addr, bytes([reg]), buf)
+    finally:
+        i2c.unlock()
+    return buf[0]
+
+def check_radio():
+    """meshtasticd owns SPI1, so don't touch the radio: ask the service and its log."""
+    if subprocess.run(["systemctl", "is-active", "--quiet", "meshtasticd"]).returncode:
+        return False, "meshtasticd not running"
+    log = subprocess.run(["journalctl", "-u", "meshtasticd", "-b", "--no-pager", "-o", "cat"],
+                         capture_output=True, text=True, timeout=5).stdout
+    return ("RF95 init success" in log), ("RF95 ok" if "RF95 init success" in log else "no RF95 init in log")
+
+def check_bme(i2c):
+    if i2c_reg(i2c, 0x77, 0xD0) != 0x60:
+        return False, "wrong chip id"
+    from adafruit_bme280 import basic as adafruit_bme280
+    return True, f"{adafruit_bme280.Adafruit_BME280_I2C(i2c).temperature:.1f} °C"
+
+def check_compass(i2c):
+    mag_ok = i2c_reg(i2c, 0x1E, 0x4F) == 0x40         # LIS2MDL WHO_AM_I
+    acc_ok = i2c_reg(i2c, 0x19, 0x0F) == 0x33         # LSM303AGR accel WHO_AM_I
+    return mag_ok and acc_ok, "magnetometer + accel" if mag_ok and acc_ok else \
+        ("no magnetometer" if not mag_ok else "no accelerometer")
+
+def check_gps(i2c):
+    while not i2c.try_lock():
+        time.sleep(0.001)
+    try:
+        found = 0x10 in i2c.scan()
+    finally:
+        i2c.unlock()
+    return found, "found at 0x10" if found else "not found at 0x10"
+
+def check_mesh():
+    with socket.create_connection(("localhost", 4403), timeout=2):
+        return True, "port 4403 open"
+
+def check_wifi():
+    ip = subprocess.run(["ip", "-4", "-o", "addr", "show", "wlan0"], capture_output=True, text=True).stdout
+    if "inet " not in ip:
+        return False, "no network"
+    with socket.create_connection(("ntfy.sh", 443), timeout=3):
+        return True, "online"
+
+def boot_selftest():
+    """Run each check and redraw after each one, so you watch it go down the list."""
+    booting.set()
+    results = []
+    def draw(done=False):
+        img = Image.new("RGB", (W, H), ui.BG)
+        ui.draw_boot(img, ImageDraw.Draw(img), results, done)
+        display.show(img)
+    i2c = None
+    checks = [("Display", lambda: (True, "ST7789 320×240")),
+              ("Radio", check_radio),
+              ("BME280", lambda: check_bme(i2c)),
+              ("Compass", lambda: check_compass(i2c)),
+              ("GPS", lambda: check_gps(i2c)),
+              ("Mesh", check_mesh),
+              ("WiFi", check_wifi)]
+    try:
+        import board
+        i2c = board.I2C()
+    except Exception as e:
+        print("selftest: no I2C:", e)
+    draw()
+    for name, fn in checks:
+        try:
+            ok, detail = fn()
+        except Exception as e:
+            ok, detail = False, type(e).__name__
+        results.append((name, ok, detail))
+        print(f"selftest: {name} {'ok' if ok else 'FAIL'} ({detail})")
+        draw()
+    draw(done=True)
+    # Draw the main screens once off-screen: fills the glyph, text and sprite caches,
+    # so the first real frames are fast (a cold face takes ~190 ms, a warm one ~4 ms).
+    t0 = time.perf_counter()
+    kb = Wiki()
+    kb.mode = "keyboard"
+    for scr in (Face(), Grid(), Conversations(), Compass(), kb):
+        img = Image.new("RGB", (W, H), ui.BG)
+        try:
+            with lock:
+                s = dict(state)
+            scr.draw(img, ImageDraw.Draw(img), s)
+        except Exception as e:
+            print("warmup:", type(e).__name__, e)
+    print(f"selftest: caches warmed in {(time.perf_counter() - t0) * 1000:.0f} ms")
+    fails = sum(not ok for _, ok, _ in results)
+    boot_skip.wait(15 if fails else 3)           # any button continues; longer if something failed
+    booting.clear()
+
 # ---------- main loop ----------
 display.init()
+push(Face())
+boot_selftest()
 threading.Thread(target=sensor_thread, daemon=True).start()
 threading.Thread(target=mesh_thread, daemon=True).start()
 threading.Thread(target=ntfy_thread, daemon=True).start()
-perf = {"press_t": 0.0, "lat": [], "t0": time.monotonic(), "cpu0": time.process_time(), "drawn": 0, "sent": 0,
-        "bytes": 0, "draw_ms": 0.0, "show_ms": 0.0, "worst_ms": 0.0}
 
 def perf_log(draw_ms, show_ms, nbytes):
     """Once a minute, one journal line: how many frames, how long they took, CPU use.
@@ -898,21 +1017,24 @@ def screen_key(snapshot):
     if s["heading"] is not None:
         s["heading"] = round(s["heading"])
     now = time.monotonic()
-    return (current, tuple(sorted((k, repr(v)) for k, v in s.items())), time.strftime("%H:%M"),
-            now < toast["until"] and toast["text"], now < banner["until"] and banner["text"])
+    return (len(stack), id(stack[-1]), tuple(sorted((k, repr(v)) for k, v in s.items())),
+            time.strftime("%H:%M"), now < toast["until"] and toast["text"],
+            now < banner["until"] and banner["text"])
 
 last_key, forced = None, True
 try:
     while True:
+        # Idle: after a minute without input, go back to the face, unless you're
+        # reading an article or on the music screen.
+        if len(stack) > 1 and time.monotonic() - last_input > IDLE_SECS \
+                and not getattr(stack[-1], "stays", False):
+            del stack[1:]
+            forced = True
         with lock:
-            if isinstance(screens[current], Messages):
-                state["unread"] = 0
             snapshot = dict(state)
         if shutting_down:
-            img = Image.new("RGB", (W, H), (0, 0, 0))
-            d = ImageDraw.Draw(img)
-            d.text((W // 2, 90), "shutting down...", font=MED, fill=WARN, anchor="ma")
-            d.text((W // 2, 130), "wait 15 s before unplugging", font=SMALL, fill=DIM, anchor="ma")
+            img = Image.new("RGB", (W, H), ui.BG)
+            ui.draw_shutdown(img, ImageDraw.Draw(img))
             display.show(img)
             redraw.wait(1)
             redraw.clear()
@@ -921,21 +1043,19 @@ try:
         if forced or key != last_key or mid_down_at:     # something changed: draw
             last_key = key
             t0 = time.perf_counter()
-            img = Image.new("RGB", (W, H), (0, 0, 0))
+            img = Image.new("RGB", (W, H), ui.BG)
             d = ImageDraw.Draw(img)
-            screens[current].draw(d, snapshot)
-            if time.monotonic() < toast["until"]:            # feedback popup
-                d.rounded_rectangle((30, 194, W - 30, 224), radius=10, fill=(45, 45, 45))
-                d.text((W // 2, 209), toast["text"], font=SMALL, fill=FG, anchor="mm")
-            if time.monotonic() < banner["until"]:           # notification banner
-                d.rounded_rectangle((8, 6, W - 8, 62), radius=12, fill=(30, 40, 60),
-                                    outline=ACCENT, width=2)
-                d.text((20, 12), banner["title"], font=SMALL, fill=ACCENT)
-                d.text((20, 36), banner["text"][:32], font=SMALL, fill=FG)
-            for i in range(len(screens)):                      # page dots
-                x = W // 2 + (i - (len(screens) - 1) / 2) * 16
-                d.ellipse((x - 3, 229, x + 3, 235), fill=FG if i == current else DIM)
-            draw_mid_feedback(d)
+            try:
+                stack[-1].draw(img, d, snapshot)
+            except Exception as e:                        # a drawing bug shouldn't kill the watch
+                print("draw error:", type(e).__name__, e)
+            now = time.monotonic()
+            if now < toast["until"]:
+                ui.draw_toast(img, d, toast["text"])
+            if now < banner["until"]:
+                ui.draw_banner(img, d, banner["title"], banner["text"])
+            if mid_down_at:
+                ui.draw_mid_hold(img, d, min(1.0, (now - mid_down_at) / 3))
             t1 = time.perf_counter()
             nbytes = display.show(img)
             if perf["press_t"]:                               # button -> pixels on the glass
@@ -943,7 +1063,7 @@ try:
                 perf["press_t"] = 0.0
             perf_log((t1 - t0) * 1000, (time.perf_counter() - t1) * 1000, nbytes)
         # Sleep until a button/event wakes us, or 0.5 s to look for state changes.
-        # While MID is down, tick fast so the hold bar fills smoothly.
+        # While MID is down, tick fast so the hold dots fill smoothly.
         forced = redraw.wait(0.05 if mid_down_at else 0.5)
         redraw.clear()
 except KeyboardInterrupt:

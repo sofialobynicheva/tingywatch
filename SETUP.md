@@ -8,6 +8,7 @@ Hostname `tingywatch`, user `sofialoby`, enable SSH, WiFi country US.
 ```
 sudo apt update && sudo apt full-upgrade -y
 sudo apt install -y git i2c-tools nmap python3-venv python3-pip python3-spidev python3-gpiozero python3-picamera2 python3-numpy python3-pil python3-meshtastic
+sudo apt install -y fonts-inter fonts-dejavu-core   # UI font + fallback for math symbols
 ```
 
 ## 3. Interfaces
