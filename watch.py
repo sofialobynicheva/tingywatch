@@ -87,34 +87,110 @@ def trend_words(rate):
 def storm(rate):
     return rate is not None and rate <= -3.6
 
+# ---------- compass + waypoint math ----------
+CAL_FILE = os.path.expanduser("~/tingywatch/data/mag_cal.txt")
+WP_FILE = os.path.expanduser("~/tingywatch/data/waypoint.txt")
+DECLINATION = 0.0     # degrees, + = east (look yours up: NOAA magnetic field calculator)
+FORWARD = (1, 0, 0)   # which sensor axis points to the watch's 12 o'clock
+
+def load_floats(path, n):
+    try:
+        with open(path) as f:
+            vals = [float(x) for x in f.read().split(",")]
+        return vals if len(vals) == n else None
+    except (FileNotFoundError, ValueError):
+        return None
+
+def save_floats(path, vals):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(",".join(f"{v:.7f}" for v in vals))
+
+mag_cal = {"offset": load_floats(CAL_FILE, 3) or [0.0, 0.0, 0.0], "on": False, "lo": None, "hi": None}
+
+def cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+def dot(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+def tilt_heading(up, mag):
+    """Heading that stays right when tilted. `up` = accelerometer (gravity reaction points up)."""
+    east = cross(mag, up)             # field x up = east
+    north = cross(up, east)           # up x east = level north
+    ne, nn = math.sqrt(dot(east, east)) or 1, math.sqrt(dot(north, north)) or 1
+    h = math.degrees(math.atan2(dot(east, FORWARD) / ne, dot(north, FORWARD) / nn))
+    return (h + DECLINATION) % 360
+
+R_EARTH = 6371000.0   # meters
+
+def haversine(lat1, lon1, lat2, lon2):
+    """Distance along Earth's surface between two GPS points, in meters."""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = p2 - p1, math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * R_EARTH * math.asin(math.sqrt(a))
+
+def bearing(lat1, lon1, lat2, lon2):
+    """Compass direction from point 1 to point 2, degrees clockwise from north."""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dl = math.radians(lon2 - lon1)
+    y = math.sin(dl) * math.cos(p2)
+    x = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+    return math.degrees(math.atan2(y, x)) % 360
+
+def fmt_dist(m):
+    return f"{m:.0f} m" if m < 1000 else f"{m / 1000:.2f} km"
+
+def draw_arrow(d, cx, cy, r, angle):
+    """Arrow pointing `angle` degrees clockwise from straight up."""
+    a = math.radians(angle)
+    def pt(dx, dy):                   # rotate (dx, dy); screen y points down
+        return (cx + dx * math.cos(a) - dy * math.sin(a), cy + dx * math.sin(a) + dy * math.cos(a))
+    d.polygon([pt(0, -r), pt(r * 0.5, r * 0.6), pt(0, r * 0.3), pt(-r * 0.5, r * 0.6)], fill=ACCENT)
+
 # ---------- background threads ----------
 def sensor_thread():
-    import board, adafruit_gps, adafruit_lis2mdl
+    import board, adafruit_gps, adafruit_lis2mdl, adafruit_lsm303_accel
     from adafruit_bme280 import basic as adafruit_bme280
     i2c = board.I2C()
     bme = adafruit_bme280.Adafruit_BME280_I2C(i2c)
+    acc = adafruit_lsm303_accel.LSM303_Accel(i2c)
     mag = adafruit_lis2mdl.LIS2MDL(i2c)
     gps = adafruit_gps.GPS_GtopI2C(i2c)
     load_history()
-    last = 0
+    last_fast = last_slow = 0
+    hx = hy = None
     while True:
         try:
             gps.update()
-            if time.monotonic() - last >= 1:
-                last = time.monotonic()
-                mx, my, _ = mag.magnetic
+            now = time.monotonic()
+            if now - last_fast >= 0.2:                 # compass: 5 times per second
+                last_fast = now
+                raw = mag.magnetic
+                if mag_cal["on"]:                      # calibrating: track each axis's min/max
+                    mag_cal["lo"] = [min(a, b) for a, b in zip(mag_cal["lo"] or raw, raw)]
+                    mag_cal["hi"] = [max(a, b) for a, b in zip(mag_cal["hi"] or raw, raw)]
+                m = [r - o for r, o in zip(raw, mag_cal["offset"])]
+                h = math.radians(tilt_heading(acc.acceleration, m))
+                if hx is None:
+                    hx, hy = math.cos(h), math.sin(h)
+                else:                                  # smooth on the unit circle: 359 -> 1 doesn't jump
+                    hx, hy = 0.7 * hx + 0.3 * math.cos(h), 0.7 * hy + 0.3 * math.sin(h)
+                with lock:
+                    state["heading"] = math.degrees(math.atan2(hy, hx)) % 360
+            if now - last_slow >= 1:                   # everything else: once per second
+                last_slow = now
                 reading = dict(temp=bme.temperature, hum=bme.relative_humidity,
-                               pres=bme.pressure,
-                               heading=math.degrees(math.atan2(my, mx)) % 360,
-                               fix=gps.has_fix, sats=gps.satellites or 0,
+                               pres=bme.pressure, fix=gps.has_fix, sats=gps.satellites or 0,
                                lat=gps.latitude, lon=gps.longitude)
                 record_pressure(reading["pres"])
                 reading["trend"] = trend_3h()
                 with lock:
                     state.update(reading)
-        except Exception as e:            # one bad I2C read shouldn't kill the thread
+        except Exception as e:                         # one bad I2C read shouldn't kill the thread
             print("sensor error:", e)
-        time.sleep(0.1)
+        time.sleep(0.05)
 
 def mesh_thread():
     global iface
@@ -206,24 +282,63 @@ class Messages:
                 show_toast("send failed")
 
 class Nav:
-    show_coords = False
+    def __init__(self):
+        self.show_coords = False
+        self.wp = load_floats(WP_FILE, 2)      # saved spot [lat, lon], or None
+
     def draw(self, d, s):
-        header(d, "Navigation")
         hd = s["heading"]
-        d.text((W // 2, 40), "--" if hd is None else f"{hd:.0f}°", font=BIG, fill=FG, anchor="ma")
-        d.text((W // 2, 115), "heading (not calibrated yet)", font=SMALL, fill=DIM, anchor="ma")
-        if not s["fix"]:
-            gps = "GPS: no fix yet"
-        elif self.show_coords:
-            gps = f"{s['lat']:.5f}, {s['lon']:.5f}"
+        if mag_cal["on"]:
+            header(d, "Compass calibration")
+            d.text((W // 2, 70), "turn the watch slowly", font=MED, fill=FG, anchor="ma")
+            d.text((W // 2, 105), "in every direction (figure 8)", font=SMALL, fill=DIM, anchor="ma")
+            footer(d, "UP when done")
+            return
+        header(d, "Navigation")
+        if self.wp and s["fix"] and hd is not None:
+            dist = haversine(s["lat"], s["lon"], *self.wp)
+            rel = bearing(s["lat"], s["lon"], *self.wp) - hd   # relative to where you're facing
+            draw_arrow(d, 90, 112, 60, rel)
+            d.text((175, 70), fmt_dist(dist), font=MED, fill=FG)
+            d.text((175, 105), "to saved spot", font=SMALL, fill=DIM)
+            d.text((175, 135), f"heading {hd:.0f}°", font=SMALL, fill=DIM)
         else:
-            gps = f"GPS fix, {s['sats']} sats (hidden)"
-        d.text((W // 2, 150), gps, font=SMALL, fill=FG, anchor="ma")
-        footer(d, "MID: show/hide location")
+            d.text((W // 2, 36), "--" if hd is None else f"{hd:.0f}°", font=BIG, fill=FG, anchor="ma")
+            if not s["fix"]:
+                gps = "GPS: no fix yet"
+            elif self.show_coords:
+                gps = f"{s['lat']:.5f}, {s['lon']:.5f}"
+            else:
+                gps = f"GPS fix, {s['sats']} sats (MID shows)"
+            d.text((W // 2, 115), gps, font=SMALL, fill=FG, anchor="ma")
+            d.text((W // 2, 145), "spot saved, waiting for fix" if self.wp else "no spot saved",
+                   font=SMALL, fill=DIM, anchor="ma")
+        footer(d, "DOWN save spot, UP calibrate")
+
     def press(self, btn):
         if btn == "mid":
             self.show_coords = not self.show_coords
             show_toast("location shown" if self.show_coords else "location hidden")
+        elif btn == "down":
+            with lock:
+                fix, lat, lon = state["fix"], state["lat"], state["lon"]
+            if not fix:
+                show_toast("need a GPS fix first")
+                return
+            self.wp = [lat, lon]
+            save_floats(WP_FILE, self.wp)
+            show_toast("spot saved")
+        elif btn == "up":
+            if not mag_cal["on"]:
+                mag_cal.update(on=True, lo=None, hi=None)
+                show_toast("calibrating...")
+            else:
+                mag_cal["on"] = False
+                lo, hi = mag_cal["lo"], mag_cal["hi"]
+                if lo and hi:
+                    mag_cal["offset"] = [(a + b) / 2 for a, b in zip(lo, hi)]   # center of the sphere
+                    save_floats(CAL_FILE, mag_cal["offset"])
+                    show_toast("compass calibrated")
 
 class Weather:
     def draw(self, d, s):
