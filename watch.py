@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # TingyWatch app: background threads collect data, the main loop draws the current screen.
-import math, os, subprocess, threading, time
+import math, os, re, subprocess, threading, time
 from collections import deque
 from html.parser import HTMLParser
 from PIL import Image, ImageDraw, ImageFont
@@ -310,6 +310,57 @@ def wrap(text, fnt, width):
         lines.append("")                      # blank line between paragraphs
     return lines
 
+# ---------- typo fixing ("did you mean") ----------
+_vocab = None                     # word length -> set of known words
+
+def vocab():
+    global _vocab
+    if _vocab is None:
+        words = set()
+        for path in ("/usr/share/dict/words", TOPICS_FILE):
+            try:
+                with open(path) as f:
+                    for line in f:
+                        words.update(re.findall(r"[a-z0-9]+", line.lower()))
+            except FileNotFoundError:
+                pass
+        _vocab = {}
+        for w in words:
+            _vocab.setdefault(len(w), set()).add(w)
+    return _vocab
+
+def edit_distance(a, b, limit=2):
+    """Levenshtein distance by dynamic programming; gives up early past `limit`."""
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1,                 # delete a letter
+                           cur[j - 1] + 1,              # insert a letter
+                           prev[j - 1] + (ca != cb)))   # swap a letter (free if they match)
+        if min(cur) > limit:
+            return limit + 1
+        prev = cur
+    return prev[-1]
+
+def correct_word(w):
+    v = vocab()
+    if len(w) <= 2 or w in v.get(len(w), ()):
+        return w                                    # short, or already a real word
+    limit = 1 if len(w) <= 4 else 2
+    best, best_d = w, limit + 1
+    for n in range(len(w) - limit, len(w) + limit + 1):
+        for cand in v.get(n, ()):
+            d = edit_distance(w, cand, limit)
+            if d < best_d:
+                best, best_d = cand, d
+                if d == 1:
+                    return best                     # can't beat 1 for a non-word
+    return best
+
+def correct_query(q):
+    return " ".join(correct_word(w) for w in q.split())
+
 KEYS = [list("ABCDEFGHIJ"), list("KLMNOPQRST"), list("UVWXYZ0123"),
         ["4", "5", "6", "7", "8", "9", "spc", "del", "go", "esc"]]
 
@@ -370,7 +421,7 @@ class Wiki:
             self.draw_keyboard(d)
             return
         title = {"topics": "Wiki", "articles": self.topic,
-                 "results": "results: " + self.query}[self.mode]
+                 "results": "results: " + getattr(self, "shown_query", self.query)}[self.mode]
         header(d, title[:26])
         if self.mode == "results" and not self.results:
             d.text((W // 2, 100), "no results", font=MED, fill=DIM, anchor="ma")
@@ -465,7 +516,16 @@ class Wiki:
         self.loading = True
         redraw.set()
         try:
-            self.results = self.search(self.query)
+            self.shown_query = self.query
+            results = self.search(self.query)
+            fixed = correct_query(self.query)
+            if fixed != self.query:                  # likely typo: search the fix too
+                better = self.search(fixed)
+                seen = {p for _, p in better}
+                results = better + [r for r in results if r[1] not in seen]
+                self.shown_query = fixed
+                show_toast("did you mean: " + fixed)
+            self.results = results[:20]
             self.mode, self.sel = "results", (1 if self.results else 0)
         except Exception as e:
             print("search error:", e)
@@ -511,22 +571,32 @@ def press(btn):
     redraw.set()
 
 def side(btn, step):
-    """Left/right: go to the screen if it wants them (keyboard), otherwise switch screens."""
+    """Left/right go to the screen if it wants them (keyboard), otherwise switch screens.
+    Returns True if holding should keep repeating."""
     if getattr(screens[current], "wants_lr", lambda: False)():
         press(btn)
-    else:
-        move(step)
+        return True
+    move(step)
+    return False                      # don't fly through screens while holding
 
-btns = []
-for pin, name in {5: "up", 6: "down", 12: "left", 26: "right"}.items():
-    b = Button(pin, bounce_time=0.05)
-    if name == "left":
-        b.when_pressed = lambda: side("left", -1)
-    elif name == "right":
-        b.when_pressed = lambda: side("right", 1)
-    else:
-        b.when_pressed = lambda n=name: press(n)
-    btns.append(b)
+def repeating(button, action, delay=0.4, rate=0.12):
+    """Hold to repeat: one step now, then after `delay` s keep stepping every `rate` s."""
+    def run():
+        if not action():
+            return
+        t0 = time.monotonic()
+        while button.is_pressed and time.monotonic() - t0 < delay:
+            time.sleep(0.01)
+        while button.is_pressed:
+            action()
+            time.sleep(rate)
+    button.when_pressed = lambda: threading.Thread(target=run, daemon=True).start()
+
+btns = {pin: Button(pin, bounce_time=0.05) for pin in (5, 6, 12, 26)}
+repeating(btns[5], lambda: press("up") or True)
+repeating(btns[6], lambda: press("down") or True)
+repeating(btns[12], lambda: side("left", -1))
+repeating(btns[26], lambda: side("right", 1))
 
 # MID: short press = this screen's action, hold 3 s = safe shutdown
 shutting_down = False
