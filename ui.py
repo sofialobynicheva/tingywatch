@@ -30,8 +30,8 @@ RED = (255, 59, 48)           # #ff3b30: only for things that need you
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FONT_ROOT = os.environ.get("TINGY_FONTS", "/usr/share/fonts")    # mockups point this elsewhere
-DEJAVU = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
-DEJAVU_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+DEJAVU = f"{FONT_ROOT}/truetype/dejavu/DejaVuSans.ttf"
+DEJAVU_BOLD = f"{FONT_ROOT}/truetype/dejavu/DejaVuSans-Bold.ttf"
 ICON_FONT = os.path.join(HERE, "assets", "tabler-icons-subset.ttf")
 
 # ---------- fonts ----------
@@ -154,6 +154,8 @@ ICONS = {
     "search": 0xEB1C, "backspace": 0xEA2D, "x": 0xEB55, "enter": 0xEA7C, "space": 0xEC0C,
     "check": 0xEA5E, "clock": 0xEA70, "back": 0xEA19, "chevron": 0xEA61, "power": 0xEB0D,
     "headphones": 0xEABD, "send": 0xEB1E, "map": 0xEAE0,
+    "settings": 0xEB20, "lock": 0xEAE2, "eye": 0xEA9A, "eye_off": 0xECF0, "shift": 0xEDDD,
+    "caps": 0xEFEF, "refresh": 0xEB13, "trash": 0xEB41, "connected": 0xEA67,
 }
 
 @lru_cache(256)
@@ -237,6 +239,7 @@ def battery_dots(img, d, right, y, pct):
     lit = 0 if pct is None else math.ceil(pct / 10)
     for i in range(10):
         dot(d, (x0 + i * 7 + 2, y), 2, (RED if low else WHITE) if i < lit else DARK)
+    return x0                                         # left edge, so the WiFi icon can sit next to it
 
 def title(img, d, text, right=None):
     """App title top-left, time (or something else) top-right in gray."""
@@ -250,7 +253,8 @@ def hint(d, text):
 # ---------- watch face ----------
 def draw_face(img, d, s, now_playing=None, latest=None):
     """now_playing: (song, artist) or None. latest: (sender, text) of the newest unread, or None."""
-    battery_dots(img, d, W - 16, 16, s.get("batt"))
+    x = battery_dots(img, d, W - 16, 16, s.get("batt"))
+    icon(img, (x - 16, 16), "wifi" if s.get("wifi") else "wifi_off", 16, WHITE if s.get("wifi") else DARK)
     matrix(img, (14, 30), time.strftime("%H:%M"), pitch=9)
     txt(d, (17, 102), time.strftime("%A, %-d %B"), 17, "Medium", GRAY)
     # lower half: two lines with small icons
@@ -280,17 +284,20 @@ def draw_face(img, d, s, now_playing=None, latest=None):
         txt(d, (46, y + 1), "No new messages", 16, "Medium", GRAY)
 
 # ---------- app grid ----------
-APPS = [("messages", "Messages"), ("music", "Music"), ("compass", "Compass"), ("book", "Wiki")]
+APPS = [("messages", "Messages"), ("music", "Music"), ("compass", "Compass"),
+        ("book", "Wiki"), ("settings", "Settings")]
+GRID_COLS = 3
 
 def draw_grid(img, d, s, sel):
+    """3 x 2: room for one more app later."""
     for i, (ic, name) in enumerate(APPS):
-        r, c = divmod(i, 2)
-        cx, cy = 88 + c * 144, 66 + r * 106
+        r, c = divmod(i, GRID_COLS)
+        cx, cy = 58 + c * 102, 70 + r * 104
         color = WHITE if i == sel else DARK
-        icon(img, (cx, cy), ic, 46, color)
-        txt(d, (cx, cy + 32), name, 16, "SemiBold" if i == sel else "Medium", color, "m")
+        icon(img, (cx, cy), ic, 40, color)
+        txt(d, (cx, cy + 28), name, 15, "SemiBold" if i == sel else "Medium", color, "m")
         if ic == "messages" and s.get("unread"):
-            dot(d, (cx + 24, cy - 20), 5, RED)
+            dot(d, (cx + 21, cy - 18), 5, RED)
 
 # ---------- messages ----------
 def draw_conversations(img, d, convos, sel):
@@ -425,25 +432,55 @@ def draw_wiki_list(img, d, heading, items, sel, loading=False, empty="Nothing he
     page_dots(d, W - 12, 56, 200, n, start, len(items))
     hint(d, "◂ back     ▴▾ choose     MID open")
 
-KEY_ICONS = {"spc": "space", "del": "backspace", "go": "search", "esc": "x"}
+# Keyboard: rows of keys; the last row holds the special keys. Rows can have different
+# lengths (10, 11, 7...), so each key gets its own width: (screen width) / (keys in the row).
+KEY_ICONS = {"spc": "space", "del": "backspace", "esc": "x"}
+KB_X0, KB_Y0, KB_KH = 10, 62, 34
 
-def draw_keyboard(img, d, query, keys, kr, kc):
-    icon(img, (26, 26), "search", 18, GRAY)
-    q = query[-24:]
-    txt(d, (44, 15), q, 20, "Medium", WHITE)
-    cx = 44 + text_width(q, font(20, "Medium")) + 2
-    d.rectangle((cx, 17, cx + 1, 39), fill=WHITE)                      # text cursor
-    kw, kh, x0, y0 = (W - 24) / 10, 38, 12, 58
-    for r, row in enumerate(keys):
+def key_x(rows, r, c):
+    """Center x of key c in row r. The stick uses this to go up/down to the nearest key."""
+    kw = (W - 2 * KB_X0) / len(rows[r])
+    return KB_X0 + c * kw + kw / 2
+
+def draw_keyboard(img, d, text, rows, kr, kc, label=None, hidden=False, shift=False,
+                  layer="abc", go_icon="search", prompt_icon="search"):
+    """label: small gray line above the text (e.g. "Password for Home").
+    hidden: show the text as dots. shift: letters are uppercase (caps lock)."""
+    # text line
+    y = 10
+    if label:
+        txt(d, (16, 8), fit(label, font(13, "Medium"), W - 32), 13, "Medium", GRAY)
+        y = 26
+    icon(img, (26, y + 12), prompt_icon, 18, GRAY)
+    shown = "•" * len(text) if hidden else text
+    f = font(20, "Medium")
+    while shown and text_width(shown, f) > W - 64:      # keep the end in view
+        shown = shown[1:]
+    txt(d, (44, y), shown, 20, "Medium", WHITE)
+    cx = 44 + text_width(shown, f) + 2
+    d.rectangle((cx, y + 2, cx + 1, y + 24), fill=WHITE)          # text cursor
+    # keys
+    for r, row in enumerate(rows):
         for c, key in enumerate(row):
-            cx, cy = x0 + c * kw + kw / 2, y0 + r * kh + kh / 2
+            x, yy = key_x(rows, r, c), KB_Y0 + r * KB_KH + KB_KH / 2
             on = (r, c) == (kr, kc)
             color = WHITE if on else DARK
             if key in KEY_ICONS:
-                icon(img, (cx, cy), KEY_ICONS[key], 22 if on else 18, color)
+                icon(img, (x, yy), KEY_ICONS[key], 22 if on else 18, color)
+            elif key == "go":
+                icon(img, (x, yy), go_icon, 22 if on else 18, color)
+            elif key == "shift":                                  # lit while caps lock is on
+                icon(img, (x, yy), "caps" if shift else "shift", 22 if on else 18,
+                     color if not shift else WHITE)
+            elif key == "eye":
+                icon(img, (x, yy), "eye_off" if hidden else "eye", 22 if on else 18, color)
+            elif key == "sym":
+                lab = "abc" if layer == "sym" else "#+="
+                txt(d, (x, yy - (9 if on else 8)), lab, 15 if on else 13, "SemiBold", color, "m")
             else:
-                txt(d, (cx, cy - (12 if on else 10)), key, 22 if on else 18, "SemiBold" if on else "Medium", color, "m")
-    hint(d, "stick move     MID type     ✕ exit")
+                ch = key.upper() if shift and key.isalpha() else key
+                txt(d, (x, yy - (12 if on else 10)), ch, 22 if on else 18,
+                    "SemiBold" if on else "Medium", color, "m")
 
 def draw_reader(img, d, heading, lines, top, per_page=8):
     pct = min(100, 100 * (top + per_page) // max(1, len(lines)))
@@ -545,3 +582,92 @@ def draw_mid_hold(img, d, frac):
 def draw_shutdown(img, d):
     txt(d, (W // 2, 96), "Shutting down", 18, "SemiBold", WHITE, "m")
     txt(d, (W // 2, 122), "Wait 15 s before unplugging", 14, "Regular", GRAY, "m")
+
+# ---------- settings ----------
+def signal_bars(d, right, mid_y, signal, color=WHITE):
+    """Signal strength as 4 columns of dots, 1 to 4 dots high (dot-matrix style)."""
+    lit = 0 if signal is None else min(4, max(1, (signal + 24) // 25))
+    for k in range(4):
+        x = right - (3 - k) * 7
+        for j in range(k + 1):
+            dot(d, (x, mid_y + 7 - j * 5), 2, color if k < lit else DARK)
+
+def draw_settings(img, d, rows, sel):
+    """rows: [(icon, label, value)]"""
+    title(img, d, "Settings")
+    for i, (ic, label, value) in enumerate(rows):
+        y, on = 56 + i * 40, i == sel
+        icon(img, (26, y + 11), ic, 20, WHITE if on else DARK)
+        txt(d, (46, y), label, 17, "SemiBold" if on else "Medium", WHITE if on else GRAY)
+        if value:
+            txt(d, (W - 16, y + 2), fit(value, font(14, "Medium"), 150), 14, "Medium", GRAY if on else DARK, "r")
+    hint(d, "◂ back     MID open")
+
+def draw_wifi(img, d, current, nets, sel, scanning=False):
+    """current: (ssid, signal) or None. nets: [(ssid, signal, secured, saved)], best signal first.
+    sel indexes nets."""
+    title(img, d, "WiFi", "Scanning…" if scanning else None)
+    # the network you're on
+    if current:
+        icon(img, (26, 58), "connected", 20, WHITE)
+        on = sel == -1                                # the current network can be selected too (UP)
+        txt(d, (46, 48), fit(current[0], font(17, "SemiBold"), W - 100), 17, "SemiBold", WHITE if on else GRAY)
+        txt(d, (46, 69), "Connected", 13, "Medium", GRAY)
+        signal_bars(d, W - 18, 58, current[1])
+    else:
+        icon(img, (26, 58), "wifi_off", 20, DARK)
+        txt(d, (46, 49), "Not connected", 17, "Medium", GRAY)
+    # what's around
+    y0, rh, n = 98, 24, 4
+    if not nets:
+        if not scanning:
+            txt(d, (16, y0), "No networks found", 16, "SemiBold", WHITE)
+            txt(d, (16, y0 + 24), "The watch only sees 2.4 GHz WiFi.", 13, "Regular", GRAY)
+            txt(d, (16, y0 + 42), "iPhone hotspot: turn on", 13, "Regular", GRAY)
+            txt(d, (16, y0 + 60), "Maximize Compatibility.", 13, "Regular", GRAY)
+        hint(d, "◂ back     (scans every 15 s)")
+        return
+    start = max(0, min(sel - 1, len(nets) - n))
+    for i, (ssid, signal, secured, saved) in enumerate(nets[start:start + n]):
+        idx, y = start + i, y0 + i * rh
+        on = idx == sel
+        f = font(16, "SemiBold" if on else "Medium")
+        tag_w = text_width("Saved", font(12, "Medium")) + 8 if saved else 0
+        draw_text(d, (16, y), fit(ssid, f, W - 90 - tag_w), f, WHITE if on else GRAY)
+        if saved:
+            txt(d, (16 + text_width(fit(ssid, f, W - 90 - tag_w), f) + 8, y + 3), "Saved", 12, "Medium", GRAY if on else DARK)
+        if secured:
+            icon(img, (W - 56, y + 10), "lock", 14, WHITE if on else DARK)
+        signal_bars(d, W - 18, y + 9, signal, WHITE if on else GRAY)
+    page_dots(d, W - 6, y0 + 4, y0 + 4 * rh, n, start, len(nets))
+    hint(d, "◂ back     MID connect     ▸ options")
+
+def draw_menu(img, d, heading, options, sel):
+    """options: [(icon, label)]"""
+    title(img, d, fit(heading, font(18, "SemiBold"), W - 90))
+    for i, (ic, label) in enumerate(options):
+        y, on = 60 + i * 36, i == sel
+        icon(img, (26, y + 11), ic, 20, WHITE if on else DARK)
+        txt(d, (46, y), label, 18 if on else 17, "SemiBold" if on else "Medium", WHITE if on else DARK)
+    hint(d, "◂ back     ▴▾ choose     MID ok")
+
+def draw_connecting(img, d, ssid, state, detail=""):
+    """state: "connecting" / "failed" / "connected"."""
+    title(img, d, "WiFi")
+    ic = {"connecting": "wifi", "failed": "wifi_off", "connected": "connected"}[state]
+    icon(img, (W // 2, 90), ic, 40, WHITE if state != "failed" else GRAY)
+    head = {"connecting": "Connecting…", "failed": "Couldn't connect", "connected": "Connected"}[state]
+    txt(d, (W // 2, 122), head, 18, "SemiBold", WHITE, "m")
+    txt(d, (W // 2, 148), fit(ssid, font(15, "Medium"), W - 40), 15, "Medium", GRAY, "m")
+    if detail:
+        txt(d, (W // 2, 170), fit(detail, font(13), W - 40), 13, "Regular", GRAY, "m")
+    if state != "connecting":
+        hint(d, "◂ back")
+
+# ---------- keyboard layouts ----------
+# Letters layer: a-z plus the symbols passwords use most, and digits.
+# Symbols layer: all 32 printable ASCII symbols (everything a WPA password can contain).
+KB_LETTERS = [list("abcdefghij"), list("klmnopqrst"), list("uvwxyz.-_@"), list("0123456789")]
+KB_SYMBOLS = [list("!@#$%^&*()"), list("-_=+[]{}\\|~"), list(";:'\",.<>/?`"), list("0123456789")]
+PASSWORD_KEYS = ["shift", "sym", "spc", "del", "eye", "go", "esc"]
+SEARCH_KEYS = ["sym", "spc", "del", "go", "esc"]

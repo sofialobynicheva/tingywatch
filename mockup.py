@@ -25,8 +25,11 @@ MESH = [("19:40", "TW2", "At the trailhead"), ("19:41", "me", "On my way"),
 CLAUDE = [("18:57", "Claude", "tingywatch: done"), ("19:30", "Mac", "training done"),
           ("20:03", "Claude", "tingywatch: needs you")]
 REPLIES = ["OK", "On my way", "Where are you?", "Need help", "All good"]
-KEYS = [list("ABCDEFGHIJ"), list("KLMNOPQRST"), list("UVWXYZ0123"),
-        ["4", "5", "6", "7", "8", "9", "spc", "del", "go", "esc"]]
+SEARCH_ROWS = ui.KB_LETTERS + [ui.SEARCH_KEYS]
+PW_ROWS = ui.KB_LETTERS + [ui.PASSWORD_KEYS]
+PW_SYM = ui.KB_SYMBOLS + [ui.PASSWORD_KEYS]
+NETS = [("Home", 82, True, True), ("Phone hotspot", 64, True, False), ("CoffeeShop Guest", 41, False, False),
+        ("NETGEAR42", 30, True, False), ("xfinitywifi", 12, False, False)]
 ARTICLE = ("Ohm's law states that the current through a conductor between two points is "
            "directly proportional to the voltage across the two points:\nI = V/R\n"
            "\x01Power\nThe power dissipated is P = I²R. Math fallback test: "
@@ -51,12 +54,29 @@ def screen(name, draw, popup=None):
     img.save(f"{OUT}/{name}.png")
     shots.append((name, img))
 
-screen("face", lambda i, d: ui.draw_face(i, d, dict(S, unread=0)))
+screen("face", lambda i, d: ui.draw_face(i, d, dict(S, unread=0, wifi="Home")))
+screen("face_no_wifi", lambda i, d: ui.draw_face(i, d, dict(S, unread=0, wifi=None)))
 screen("face_music_unread", lambda i, d: ui.draw_face(i, d, S, now_playing=SONG[:2],
                                                      latest=("TW2", "bring the water filter")))
 screen("face_storm_lowbatt", lambda i, d: ui.draw_face(i, d, dict(S, storm=True, trend=-4.2, batt=12),
                                                       latest=("TW2", "bring the water filter")))
 screen("app_grid", lambda i, d: ui.draw_grid(i, d, S, 0))
+screen("app_grid_settings", lambda i, d: ui.draw_grid(i, d, S, 4))
+screen("settings", lambda i, d: ui.draw_settings(i, d, [("wifi", "WiFi", "Home")], 0))
+screen("wifi", lambda i, d: ui.draw_wifi(i, d, ("Home", 82), NETS[1:], 0))
+screen("wifi_scanning", lambda i, d: ui.draw_wifi(i, d, None, [], 0, scanning=True))
+screen("wifi_none_found", lambda i, d: ui.draw_wifi(i, d, None, [], 0))
+screen("wifi_options", lambda i, d: ui.draw_menu(i, d, "Home", [("wifi", "Connect"), ("trash", "Forget network")], 1))
+screen("password", lambda i, d: ui.draw_keyboard(i, d, "correct-horse", PW_ROWS, 1, 4, label="Password for Phone hotspot",
+                                                 go_icon="enter", prompt_icon="lock"))
+screen("password_caps", lambda i, d: ui.draw_keyboard(i, d, "correct-horseB", PW_ROWS, 4, 0, label="Password for Phone hotspot",
+                                                      shift=True, go_icon="enter", prompt_icon="lock"))
+screen("password_symbols", lambda i, d: ui.draw_keyboard(i, d, "correct-horseB4!", PW_SYM, 0, 0, label="Password for Phone hotspot",
+                                                         layer="sym", go_icon="enter", prompt_icon="lock"))
+screen("password_hidden", lambda i, d: ui.draw_keyboard(i, d, "correct-horseB4!", PW_ROWS, 4, 4, label="Password for Phone hotspot",
+                                                        hidden=True, go_icon="enter", prompt_icon="lock"))
+screen("wifi_connecting", lambda i, d: ui.draw_connecting(i, d, "Phone hotspot", "connecting"))
+screen("wifi_failed", lambda i, d: ui.draw_connecting(i, d, "Phone hotspot", "failed", "Wrong password? Nothing was saved."))
 screen("conversations", lambda i, d: ui.draw_conversations(i, d, CONVOS, 0))
 screen("thread_mesh", lambda i, d: ui.draw_thread(i, d, "TW2", MESH, False))
 screen("reply_picker", lambda i, d: ui.draw_reply_picker(i, d, "TW2", REPLIES, 1))
@@ -65,7 +85,7 @@ screen("compass_waypoint", lambda i, d: ui.draw_compass(i, d, S, wp_dist="1.4 km
 screen("compass_nofix", lambda i, d: ui.draw_compass(i, d, dict(S, fix=False)))
 screen("wiki_list", lambda i, d: ui.draw_wiki_list(i, d, "Wiki", ["First aid", "Cars", "Electronics", "Math",
                                                                  "Physics", "Survival", "Search…"], 2))
-screen("wiki_keyboard", lambda i, d: ui.draw_keyboard(i, d, "ohms law", KEYS, 3, 8))
+screen("wiki_keyboard", lambda i, d: ui.draw_keyboard(i, d, "ohms law", SEARCH_ROWS, 4, 3))
 screen("wiki_reader", lambda i, d: ui.draw_reader(i, d, "Ohm's law", ui.wrap(ARTICLE, ui.font(15), ui.W - 32), 0))
 screen("music", lambda i, d: ui.draw_music(i, d, SONG, True, 83, 337))
 screen("music_volume", lambda i, d: ui.draw_music(i, d, SONG, False, 83, 337, volume=60, vol_mode=True))

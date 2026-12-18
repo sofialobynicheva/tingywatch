@@ -1,0 +1,12 @@
+// TingyWatch: let the app (running as sofialoby, as a systemd service with no login
+// session) scan, connect, and add/forget WiFi networks through NetworkManager.
+// Exactly these three NetworkManager actions, for this one user. Nothing else changes.
+// Install: sudo cp polkit/50-tingywatch-wifi.rules /etc/polkit-1/rules.d/
+polkit.addRule(function(action, subject) {
+    if (subject.user == "sofialoby" &&
+        (action.id == "org.freedesktop.NetworkManager.wifi.scan" ||
+         action.id == "org.freedesktop.NetworkManager.network-control" ||
+         action.id == "org.freedesktop.NetworkManager.settings.modify.system")) {
+        return polkit.Result.YES;
+    }
+});

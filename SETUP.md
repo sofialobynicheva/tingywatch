@@ -108,3 +108,16 @@ tail -f ~/wiki/packs.log
   (see https://download.kiwix.org/zim/).
 - The app's `wiki.py` worker opens every `~/wiki/*.zim` when it starts. Restart the app after
   adding packs: `sudo systemctl restart tingywatch`.
+
+## 13. WiFi from the watch (Settings app)
+The app stays a normal user. A polkit rule lets `sofialoby` do exactly three NetworkManager
+actions: scan (`wifi.scan`), connect/disconnect (`network-control`) and add/forget saved networks
+(`settings.modify.system`).
+```
+sudo cp ~/tingywatch/polkit/50-tingywatch-wifi.rules /etc/polkit-1/rules.d/
+sudo chmod 644 /etc/polkit-1/rules.d/50-tingywatch-wifi.rules
+nmcli general permissions | grep -E "wifi.scan|network-control|modify.system"   # all three: yes
+```
+polkit reloads rules by itself. Passwords for new networks go to NetworkManager over D-Bus
+(not on a command line) and are stored root-only in `/etc/NetworkManager/system-connections/`.
+The Pi Zero 2 W only sees 2.4 GHz networks (iPhone hotspot: Maximize Compatibility).

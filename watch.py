@@ -8,7 +8,7 @@ import itertools, json, math, os, socket, subprocess, sys, threading, time
 from collections import deque
 from PIL import Image, ImageDraw
 from gpiozero import Button
-import display, ui
+import display, ui, wifi
 
 # Under systemd, stdout is a pipe, so Python buffers prints in 8 KB blocks and log lines
 # show up minutes late (or never). Line buffering sends each line to the journal right away.
@@ -24,6 +24,7 @@ IDLE_SECS = 60                  # no input this long: go back to the face
 # Each message is (hh:mm, sender, text); sender "me" = sent from the watch.
 state = {"temp": None, "hum": None, "pres": None, "heading": None, "trend": None,
          "fix": False, "sats": 0, "lat": None, "lon": None, "mesh": "connecting", "batt": None,
+         "wifi": None,                  # name of the WiFi network we're on, or None
          "convos": {"mesh": {"name": "#tingy", "msgs": (), "unread": 0, "seq": 0, "read_only": False},
                     "claude": {"name": "Claude", "msgs": (), "unread": 0, "seq": 0, "read_only": True}}}
 lock = threading.Lock()
@@ -333,21 +334,22 @@ class Grid:
     def draw(self, img, d, s):
         ui.draw_grid(img, d, dict(s, unread=sum(c["unread"] for c in s["convos"].values())), self.sel)
     def press(self, btn):
-        r, c = divmod(self.sel, 2)
+        cols, n = ui.GRID_COLS, len(ui.APPS)
+        r, c = divmod(self.sel, cols)
         if btn == "left":
             if c == 0:
                 return False                         # left column: back to the face
-            c = 0
+            c -= 1
         elif btn == "right":
-            c = 1
+            c = min(c + 1, cols - 1)
         elif btn == "up":
-            r = 0
+            r = max(0, r - 1)
         elif btn == "down":
-            r = 1
+            r = min(r + 1, (n - 1) // cols)
         elif btn == "mid":
-            push([Conversations, Music, Compass, Wiki][self.sel]())
+            push([Conversations, Music, Compass, Wiki, Settings][self.sel]())
             return True
-        self.sel = r * 2 + c
+        self.sel = min(r * cols + c, n - 1)          # the empty 6th slot snaps to the last app
         return True
 
 class Conversations:
@@ -486,6 +488,176 @@ class Compass:
             save_floats(CAL_FILE, mag_cal["offset"])
             show_toast("Compass calibrated")
 
+# ---------- settings: WiFi ----------
+def wifi_status_thread():
+    """Every 10 s: which network are we on? For the face's WiFi icon and the Settings row."""
+    while True:
+        cur = wifi.current()
+        with lock:
+            changed = state["wifi"] != (cur and cur[0])
+            state["wifi"] = cur and cur[0]
+        if changed:
+            redraw.set()
+        time.sleep(10)
+
+class Settings:
+    def __init__(self):
+        self.sel = 0
+    def draw(self, img, d, s):
+        ui.draw_settings(img, d, [("wifi", "WiFi", s["wifi"] or "Not connected")], self.sel)
+    def press(self, btn):
+        if btn == "mid":
+            push(WifiScreen())
+        return btn != "left"
+
+class WifiScreen:
+    """The network you're on (sel = -1), then networks in range (sel 0..), strongest first.
+    Scans in a background thread every 15 s while this screen is on top of the stack."""
+    def __init__(self):
+        self.current, self.nets, self.saved = None, [], {}
+        self.sel, self.scanning = 0, True             # "Scanning…" until the first list is in
+        threading.Thread(target=self.scan_loop, daemon=True).start()
+
+    def scan_loop(self):
+        self.scan(rescan=False)                      # NetworkManager's last scan: instant
+        for _ in range(20):                          # the thread starts before push(); wait for it
+            if self in stack:
+                break
+            time.sleep(0.05)
+        while self in stack:                         # stops once you leave the WiFi screen
+            if stack[-1] is self:                    # not while a password or menu is on top
+                self.scan(rescan=True)
+            for _ in range(15):
+                time.sleep(1)
+                if self not in stack:
+                    return
+
+    def scan(self, rescan=True):
+        self.scanning = rescan
+        redraw.set()
+        try:
+            saved, cur = wifi.saved(), wifi.current()
+            nets = wifi.scan(rescan)
+            self.saved, self.current = saved, cur
+            self.nets = [n for n in nets if not cur or n[0] != cur[0]]
+            self.sel = max(-1 if cur else 0, min(self.sel, len(self.nets) - 1))
+            with lock:
+                state["wifi"] = cur and cur[0]
+        except Exception as e:
+            print("wifi scan error:", type(e).__name__)
+        finally:
+            self.scanning = False
+            redraw.set()
+
+    def draw(self, img, d, s):
+        rows = [(ssid, sig, secured, ssid in self.saved) for ssid, sig, secured, _ in self.nets]
+        ui.draw_wifi(img, d, self.current, rows, self.sel, scanning=self.scanning)
+
+    def press(self, btn):
+        if btn == "up":
+            self.sel = max(-1 if self.current else 0, self.sel - 1)
+        elif btn == "down":
+            self.sel = min(len(self.nets) - 1, self.sel + 1) if self.nets else self.sel
+        elif btn in ("mid", "right"):
+            if self.sel == -1 and self.current:      # the network you're on: options only
+                ssid = self.current[0]
+                if ssid in self.saved:
+                    push(NetworkMenu(self, ssid, self.saved[ssid], current=True))
+            elif 0 <= self.sel < len(self.nets):
+                ssid, _, secured, security = self.nets[self.sel]
+                if btn == "right":
+                    if ssid in self.saved:
+                        push(NetworkMenu(self, ssid, self.saved[ssid]))
+                    else:
+                        show_toast("Not saved yet")
+                elif ssid in self.saved:             # known: connect right away
+                    uuid = self.saved[ssid]
+                    push(Connecting(self, ssid, lambda: (wifi.up(uuid), "")))
+                elif secured:
+                    push(PasswordEntry(self, ssid, security))
+                else:
+                    push(Connecting(self, ssid, lambda: wifi.connect_new(ssid, "", security)))
+        return btn != "left"
+
+class NetworkMenu:
+    def __init__(self, home, ssid, uuid, current=False):
+        self.home, self.ssid, self.uuid = home, ssid, uuid
+        self.options = ([] if current else [("wifi", "Connect")]) + [("trash", "Forget network")]
+        self.sel = 0
+    def draw(self, img, d, s):
+        ui.draw_menu(img, d, self.ssid, self.options, self.sel)
+    def press(self, btn):
+        if btn == "up":
+            self.sel = max(0, self.sel - 1)
+        elif btn == "down":
+            self.sel = min(len(self.options) - 1, self.sel + 1)
+        elif btn == "mid":
+            label = self.options[self.sel][1]
+            if label == "Connect":
+                uuid = self.uuid
+                stack[-1] = Connecting(self.home, self.ssid, lambda: (wifi.up(uuid), ""))
+            else:
+                def forget(uuid=self.uuid, home=self.home):
+                    show_toast("Forgotten" if wifi.forget(uuid) else "Couldn't forget it")
+                    home.scan(rescan=False)
+                threading.Thread(target=forget, daemon=True).start()
+                pop()
+        return btn != "left"
+
+class PasswordEntry:
+    """Password for a new network. Shown while you type; the eye key hides it.
+    The text lives only in this object and is cleared as soon as it's handed over."""
+    def __init__(self, home, ssid, security):
+        self.home, self.ssid, self.security = home, ssid, security
+        self.kb = Keyboard(ui.PASSWORD_KEYS, max_len=63)       # WPA passwords: 8-63 characters
+    def wants_lr(self):
+        return True
+    def draw(self, img, d, s):
+        self.kb.draw(img, d, label=f"Password for {self.ssid}", go_icon="enter", prompt_icon="lock")
+    def press(self, btn):
+        key = self.kb.press(btn)
+        if key == "esc":
+            self.kb.text = ""
+            pop()
+        elif key == "go":
+            if len(self.kb.text) < 8:
+                show_toast("At least 8 characters")
+                return True
+            pw, self.kb.text = self.kb.text, ""
+            ssid, sec = self.ssid, self.security
+            push(Connecting(self.home, ssid, lambda: wifi.connect_new(ssid, pw, sec)))
+        return True
+
+class Connecting:
+    """Runs a connect job in a thread. Success: back to the WiFi list. Failure: shows why;
+    LEFT goes back (to the password screen, empty, if it came from there)."""
+    def __init__(self, home, ssid, job):
+        self.home, self.ssid, self.status, self.detail = home, ssid, "connecting", ""
+        def run():
+            try:
+                ok, msg = job()
+            except Exception as e:
+                ok, msg = False, type(e).__name__
+            self.status, self.detail = ("connected" if ok else "failed"), ("" if ok else msg or "")
+            redraw.set()
+            if ok:
+                cur = wifi.current()
+                with lock:
+                    state["wifi"] = cur and cur[0]
+                time.sleep(1.5)
+                if self in stack and self.home in stack:          # back to the list
+                    del stack[stack.index(self.home) + 1:]
+                    self.home.sel = -1
+                    threading.Thread(target=self.home.scan, args=(False,), daemon=True).start()
+                redraw.set()
+        threading.Thread(target=run, daemon=True).start()
+    def draw(self, img, d, s):
+        ui.draw_connecting(img, d, self.ssid, self.status, self.detail)
+    def press(self, btn):
+        if btn == "left" and self.status == "connecting":
+            show_toast("Still trying in the background")
+        return btn != "left"
+
 # ---------- offline library (the work happens in wiki.py, a separate process) ----------
 TOPICS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wiki_topics.txt")
 
@@ -565,8 +737,54 @@ class WikiClient:
 
 library = WikiClient()
 
-KEYS = [list("ABCDEFGHIJ"), list("KLMNOPQRST"), list("UVWXYZ0123"),
-        ["4", "5", "6", "7", "8", "9", "spc", "del", "go", "esc"]]
+class Keyboard:
+    """On-screen keyboard: rows of keys (layouts in ui.py), the last row special keys.
+    press() returns "go" or "esc" when one of those is pressed, otherwise None."""
+    def __init__(self, specials, max_len=None):
+        self.specials, self.max_len = specials, max_len
+        self.text, self.layer, self.shift, self.hidden = "", "abc", False, False
+        self.r = self.c = 0
+
+    def rows(self):
+        return (ui.KB_SYMBOLS if self.layer == "sym" else ui.KB_LETTERS) + [self.specials]
+
+    def press(self, btn):
+        rows = self.rows()
+        if btn in ("left", "right"):                 # wraps around within the row
+            self.c = (self.c + (1 if btn == "right" else -1)) % len(rows[self.r])
+        elif btn in ("up", "down"):
+            # Rows have different lengths (10, 11, 5, 7 keys), so "straight up" means
+            # the key in the next row whose center is closest to this key's center.
+            x = ui.key_x(rows, self.r, self.c)
+            self.r = (self.r + (1 if btn == "down" else -1)) % len(rows)
+            self.c = min(range(len(rows[self.r])), key=lambda c: abs(ui.key_x(rows, self.r, c) - x))
+        elif btn == "mid":
+            key = rows[self.r][self.c]
+            if key in ("go", "esc"):
+                return key
+            if key == "spc":
+                self.type(" ")
+            elif key == "del":
+                self.text = self.text[:-1]
+            elif key == "shift":
+                self.shift = not self.shift           # caps lock: stays on until pressed again
+            elif key == "eye":
+                self.hidden = not self.hidden
+            elif key == "sym":
+                self.layer = "abc" if self.layer == "sym" else "sym"
+                self.c = min(self.c, len(self.rows()[self.r]) - 1)
+            else:
+                self.type(key.upper() if self.shift and key.isalpha() else key)
+        return None
+
+    def type(self, ch):
+        if self.max_len is None or len(self.text) < self.max_len:
+            self.text += ch
+
+    def draw(self, img, d, **kw):
+        ui.draw_keyboard(img, d, self.text, self.rows(), self.r, self.c, hidden=self.hidden,
+                         shift=self.shift, layer=self.layer, **kw)
+
 READER_LINES = 8                  # lines per screen in the reader
 
 class Wiki:
@@ -577,7 +795,7 @@ class Wiki:
         self.mode = "topics"       # topics/articles/keyboard/results/reading
         self.sel, self.top = 0, 0
         self.topic, self.title, self.src, self.lines = None, "", "", []
-        self.query, self.shown_query, self.kr, self.kc, self.results = "", "", 0, 0, []
+        self.kb, self.shown_query, self.results = Keyboard(ui.SEARCH_KEYS, max_len=60), "", []
         self.back = "articles"     # where LEFT goes from an article
         self.pending = None        # id of the request we're waiting for (None = not loading)
 
@@ -607,7 +825,7 @@ class Wiki:
         elif self.mode == "reading":
             ui.draw_reader(img, d, self.title, self.lines, self.top, READER_LINES)
         elif self.mode == "keyboard":
-            ui.draw_keyboard(img, d, self.query, KEYS, self.kr, self.kc)
+            self.kb.draw(img, d)
         else:
             heading = {"topics": "Wiki", "articles": self.topic, "results": f"“{self.shown_query}”"}[self.mode]
             ui.draw_wiki_list(img, d, heading, self.items(), self.sel, empty="No results")
@@ -627,7 +845,11 @@ class Wiki:
                 self.mode = self.back
             return True
         if self.mode == "keyboard":
-            self.press_key(btn)
+            key = self.kb.press(btn)
+            if key == "esc":
+                self.mode, self.sel = "topics", len(TOPICS)
+            elif key == "go":
+                self.run_search()
             return True
         n = len(self.items())
         if btn == "left":
@@ -645,7 +867,7 @@ class Wiki:
             choice = self.items()[self.sel]
             if self.mode == "topics":
                 if choice == "Search…":
-                    self.mode, self.kr, self.kc = "keyboard", 0, 0
+                    self.mode = "keyboard"
                 else:
                     self.topic, self.mode, self.sel = choice, "articles", 0
             elif self.mode == "results":
@@ -654,33 +876,11 @@ class Wiki:
                 self.open(back="articles", title=choice)
         return True
 
-    def press_key(self, btn):
-        if btn == "up":
-            self.kr = (self.kr - 1) % len(KEYS)
-        elif btn == "down":
-            self.kr = (self.kr + 1) % len(KEYS)
-        elif btn == "left":
-            self.kc = (self.kc - 1) % 10
-        elif btn == "right":
-            self.kc = (self.kc + 1) % 10
-        elif btn == "mid":
-            key = KEYS[self.kr][self.kc]
-            if key == "spc":
-                self.query += " "
-            elif key == "del":
-                self.query = self.query[:-1]
-            elif key == "esc":
-                self.mode, self.sel = "topics", len(TOPICS)
-            elif key == "go":
-                self.run_search()
-            else:
-                self.query += key.lower()
-
     def run_search(self):
-        if not self.query.strip():
+        q = self.kb.text.lower()
+        if not q.strip():
             show_toast("Type something first")
             return
-        q = self.query
         def done(msg, rid=None):
             if self.pending != rid:
                 return                               # cancelled, or an older request
@@ -919,6 +1119,7 @@ boot_selftest()
 threading.Thread(target=sensor_thread, daemon=True).start()
 threading.Thread(target=mesh_thread, daemon=True).start()
 threading.Thread(target=ntfy_thread, daemon=True).start()
+threading.Thread(target=wifi_status_thread, daemon=True).start()
 
 def perf_log(draw_ms, show_ms, nbytes):
     """Once a minute, one journal line: how many frames, how long they took, CPU use.

@@ -44,14 +44,17 @@ def rank(fname):
 class TextOnly(HTMLParser):
     """Turns an article's HTML into plain text: keep paragraphs, drop tables/citations.
     Section headings come out as lines starting with \\x01, which ui.wrap keeps whole."""
-    SKIP = {"style", "script", "table", "sup", "figure", "head", "h1", "nav", "footer"}   # h1 = the title, already in the header
+    SKIP = {"style", "script", "table", "sup", "figure", "head", "h1", "nav", "footer", "button", "details"}   # h1 = the title, already in the header
     BLOCK = {"p", "li", "h2", "h3", "h4", "br", "div", "dt", "dd"}
     HEAD = {"h2", "h3", "h4"}
-    NOISE = {"hatnote", "shortdescription", "dablink", "navbox", "reflist", "mw-references-wrap"}
+    NOISE = {"hatnote", "shortdescription", "dablink", "navbox", "reflist", "mw-references-wrap",
+             "toc", "toc-title", "page-sidebar", "sidebar-wiki-toc",          # iFixit: sidebar/contents
+             "comments-container", "js-comments", "comment-row", "comment-thread"}   # iFixit: user comments
     def __init__(self):
         super().__init__()
         self.parts, self.skip = [], 0
         self.divs = []               # per open <div>: is it noise we're skipping?
+        self.in_head = 0             # inside <h2>-<h4>: no line breaks, or the heading would split
         self.math_pending = False    # inside a formula wrapper that hasn't shown a <math> yet
     def formula(self, tex, block):
         text = tex_to_text(tex)
@@ -75,15 +78,23 @@ class TextOnly(HTMLParser):
                 self.formula(a.get("alt", ""), "block" in a.get("class", ""))
             self.math_pending = False
             return
+        step_title = False
         if tag == "div":
-            noise = bool(self.NOISE & set((dict(attrs).get("class") or "").split()))
+            a = dict(attrs)
+            names = set((a.get("class") or "").split()) | {a.get("id") or ""}
+            noise = bool(self.NOISE & names)
             self.divs.append(noise)
             self.skip += noise
+            step_title = "step-title" in names               # iFixit "Step 1": a heading
         if tag in self.SKIP:
             self.skip += 1
+        elif tag in self.BLOCK and not self.skip and self.in_head and tag not in self.HEAD:
+            self.parts.append(" ")                   # "Step 1" + "Remove screws": same heading line
         elif tag in self.BLOCK and not self.skip:
             self.parts.append("\n")
             if tag in self.HEAD:
+                self.in_head += 1
+            if tag in self.HEAD or (tag == "div" and step_title):
                 self.parts.append("\x01")
             if tag == "li":
                 self.parts.append("• ")
@@ -95,13 +106,20 @@ class TextOnly(HTMLParser):
             self.skip = max(0, self.skip - 1)
         if tag in self.SKIP and self.skip:
             self.skip -= 1
-        elif tag in self.BLOCK and not self.skip:
+        elif tag in self.HEAD and self.in_head and not self.skip:
+            self.in_head -= 1
+            self.parts.append("\n")
+        elif tag in self.BLOCK and not self.skip and not self.in_head:
             self.parts.append("\n")
     def handle_data(self, data):
         if not self.skip:
-            self.parts.append(data)
+            # A newline in HTML text is just whitespace (from how the file is indented);
+            # real line breaks come from tags. iFixit's files are indented, so keeping them
+            # split "Step 1" off its own heading.
+            self.parts.append(data.replace("\n", " ").replace("\r", " "))
 
 INVISIBLE = dict.fromkeys(map(ord, "\u00ad\u200b\u200c\u200d\u2060\ufeff"))  # zero-width chars: fonts draw them as boxes
+NAV_LINES = {"Go to step 1 ↓", "Introduction", "Load more comments", "Featured Guide"}
 JUNK_HEADINGS = {"References", "External links", "See also", "Notes", "Further reading", "Sources", "Bibliography"}
 
 def html_to_text(html):
@@ -115,6 +133,18 @@ def html_to_text(html):
             continue
         if x.startswith("\x01") and x[1:] in JUNK_HEADINGS:
             break                        # the rest is reference lists: nothing to read on a watch
+        if x in NAV_LINES or x.startswith("Comments:"):
+            continue
+        if out and out[-1] == "•":       # a bullet whose text landed in its own block
+            out[-1] = x if x.startswith("\x01") else "• " + x     # (a step heading needs no bullet)
+            continue
+        if out and out[-1].endswith(":") and len(out[-1]) <= 25 and len(x) <= 40 \
+                and not out[-1].startswith("\x01") and "=" not in x:    # not "where:" + a formula
+            out[-1] += " " + x           # "Time Required:" + "5 - 10 minutes" on one line
+            continue
+        if out and out[-1] == "Last updated on":
+            out[-1] += " " + x
+            continue
         out.append(x)
     # drop a heading with nothing under it (e.g. sections that were only a table)
     return "\n".join(x for i, x in enumerate(out)
@@ -183,29 +213,62 @@ class Library:
             except Exception as e:
                 print(f"wiki: can't open {name}: {type(e).__name__}", file=sys.stderr)
         self.searchers = {}                          # archive index -> Searcher (reused)
+        self.suggesters = {}                         # archive index -> SuggestionSearcher (titles)
         self.layouts = OrderedDict()                 # (ref, width) -> wrapped lines, newest last
 
-    def search(self, q, n=12):
-        """Search every archive; merge round-robin (best hit of each pack first) and
-        drop titles a higher-priority pack already gave."""
+    def search(self, q, n=10):
+        """Search every pack and rank all hits together. libzim gives no scores we could
+        compare across packs, so: does the title contain the words you typed (most weight),
+        where the hit sat in its own pack's list, and how many pages in that pack match at
+        all (a pack with thousands of matches is more "about" this than one with three).
+        Same title in two packs: the higher-priority pack's copy wins."""
+        import math
         from libzim.search import Query, Searcher
-        per = []
+        from libzim.suggestion import SuggestionSearcher
+        words = [w for w in re.findall(r"[a-z0-9]+", q.lower()) if len(w) > 1]
+        qjoined = "".join(re.findall(r"[a-z0-9]+", q.lower()))
+        def title_match(title):
+            """1 per query word found in the title (prefixes count: "ohms" ~ "ohm"), as a
+            share; +1 if the title IS the query (spaces ignored: "snake bite" = "Snakebite");
+            a little off for each extra title word ("Snake Bite Love" < "Snakebite")."""
+            tw = re.findall(r"[a-z0-9]+", title.lower())
+            hit = sum(any(t.startswith(w) or (len(t) > 2 and w.startswith(t)) for t in tw) for w in words)
+            if "".join(tw) == qjoined:
+                return 2
+            extra = max(0, len(tw) - len(words))
+            return (hit / len(words) if words else 0) - 0.08 * extra
+        scored = []
         for i, (label, _, z) in enumerate(self.zims):
             if not z.has_fulltext_index:
                 continue
             try:
                 if i not in self.searchers:
                     self.searchers[i] = Searcher(z)
-                hits = self.searchers[i].search(Query().set_query(q)).get_results(0, n)
-                per.append([(h.title, label, f"{i}:{h.path}") for h in hits])
+                found = self.searchers[i].search(Query().set_query(q))
+                est = found.get_estimated_matches()
+                for pos, h in enumerate(found.get_results(0, n)):
+                    score = 3 * title_match(h.title) + 0.15 * math.log10(est + 1) - 0.1 * pos
+                    scored.append((-score, i, h.title, label, f"{i}:{h.path}"))
+                # Title search too: a pack's full-text index can bury a page that's named
+                # exactly what you typed (iFixit's ranks tools above "iPhone 8 Battery Replacement").
+                if i not in self.suggesters:
+                    self.suggesters[i] = SuggestionSearcher(z)
+                for pos, path in enumerate(self.suggesters[i].suggest(q).get_results(0, 5)):
+                    e = z.get_entry_by_path(path)
+                    hops = 0
+                    while e.is_redirect and hops < 5:     # "Snake Bite" -> "Snakebite": one hit, real page
+                        e, hops = e.get_redirect_entry(), hops + 1
+                    title, path = e.title, e.path
+                    score = 3 * title_match(title) + 0.15 * math.log10(est + 1) - 0.1 * pos
+                    scored.append((-score, i, title, label, f"{i}:{path}"))
             except Exception as e:
                 print(f"wiki: search failed in {label}: {type(e).__name__}", file=sys.stderr)
+        self.best_title_match = max((title_match(t) for _, _, t, _, _ in scored), default=0)
         out, seen = [], set()
-        for k in range(n):
-            for hits in per:
-                if k < len(hits) and hits[k][0].lower() not in seen:
-                    seen.add(hits[k][0].lower())
-                    out.append(hits[k])
+        for _, _, title, label, ref in sorted(scored):
+            if title.lower() not in seen:
+                seen.add(title.lower())
+                out.append((title, label, ref))
         return out[:30]
 
     def entry(self, ref):
@@ -265,7 +328,10 @@ def serve():
         try:
             if op == "search":
                 q = req["q"]
-                results, fixed = lib.search(q), correct_query(q)
+                results = lib.search(q)
+                # "Did you mean": only if no title already has every word you typed
+                # (a 2nd search costs 2-3 s, and "iphone" isn't in the dictionary).
+                fixed = q if lib.best_title_match >= 1 else correct_query(q)
                 if fixed != q:                       # likely typo: search the fix too, its hits first
                     better = lib.search(fixed)
                     seen = {r[0].lower() for r in better}
