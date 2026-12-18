@@ -1,0 +1,167 @@
+# Cars
+Internal combustion engine
+Four-stroke engine
+Manual transmission
+Automatic transmission
+Differential (mechanical device)
+Disc brake
+Anti-lock braking system
+Turbocharger
+Supercharger
+Spark plug
+Motor oil
+Tire
+Automotive battery
+Jump start (vehicle)
+On-board diagnostics
+Check engine light
+Electric vehicle
+Regenerative braking
+Radar detector
+Radar gun
+
+# Math
+Derivative
+Integral
+Chain rule
+Integration by parts
+Limit (mathematics)
+Taylor series
+List of trigonometric identities
+Unit circle
+Logarithm
+Exponential function
+Euler's formula
+Complex number
+Matrix (mathematics)
+Determinant
+Eigenvalues and eigenvectors
+Differential equation
+Laplace transform
+Fourier series
+Vector calculus
+Probability
+Normal distribution
+Binary number
+Hexadecimal
+
+# Physics
+Newton's laws of motion
+Equations of motion
+Projectile motion
+Work (physics)
+Kinetic energy
+Momentum
+Torque
+Moment of inertia
+Simple harmonic motion
+Gravity
+Doppler effect
+Wavelength
+Speed of light
+Thermodynamics
+Ideal gas law
+Bernoulli's principle
+Buoyancy
+
+# Electronics
+Ohm's law
+Kirchhoff's circuit laws
+Voltage divider
+Resistor
+Electronic color code
+Capacitor
+Inductor
+RC circuit
+Diode
+Transistor
+MOSFET
+Operational amplifier
+Pulse-width modulation
+Serial Peripheral Interface
+I2C
+Universal asynchronous receiver-transmitter
+Lithium polymer battery
+Antenna (radio)
+LoRa
+Raspberry Pi
+
+# Chemistry
+Periodic table
+Atom
+Chemical bond
+Mole (unit)
+Stoichiometry
+PH
+Acid-base reaction
+Redox
+Electrolysis
+Combustion
+Chemical equilibrium
+
+# Rockets & space
+Rocket
+Rocket engine
+Solid-propellant rocket
+Thrust vector control
+Specific impulse
+Tsiolkovsky rocket equation
+Orbital mechanics
+Escape velocity
+PID controller
+Inertial measurement unit
+Global Positioning System
+
+# Computers
+Python (programming language)
+Linux
+Git
+Binary search algorithm
+Big O notation
+Hash function
+SHA-2
+Public-key cryptography
+Advanced Encryption Standard
+Internet protocol suite
+Wi-Fi
+
+# First aid
+First aid
+Cardiopulmonary resuscitation
+Bleeding
+Burn
+Choking
+Heat stroke
+Hypothermia
+Bone fracture
+Anaphylaxis
+Concussion
+Dehydration
+
+# Survival
+Survival skills
+Water purification
+Fire making
+Bushcraft
+Knot
+Bowline
+Foraging
+Poison ivy
+Edible mushroom
+
+# Weather
+Atmospheric pressure
+Thunderstorm
+Lightning
+Tornado
+Heat index
+Wind chill
+
+# Navigation
+Compass
+Magnetic declination
+Orienteering
+Celestial navigation
+Polaris
+Latitude
+Longitude

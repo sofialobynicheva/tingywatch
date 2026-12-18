@@ -2,6 +2,7 @@
 # TingyWatch app: background threads collect data, the main loop draws the current screen.
 import math, os, subprocess, threading, time
 from collections import deque
+from html.parser import HTMLParser
 from PIL import Image, ImageDraw, ImageFont
 from gpiozero import Button
 import display
@@ -241,7 +242,170 @@ class Weather:
             d.text((W // 2, 198), "STORM WARNING", font=MED, fill=WARN, anchor="ma")
     def press(self, btn): pass
 
-screens = [Home(), Messages(), Nav(), Weather()]
+# ---------- offline Wikipedia ----------
+WIKI_FILE = os.path.expanduser("~/wiki/wikipedia_en_all_mini_2026-09.zim")
+TOPICS_FILE = os.path.expanduser("~/tingywatch/wiki_topics.txt")
+
+def load_topics():
+    """'# Category' lines start a section; every other line is an article title."""
+    topics, current = {}, None
+    with open(TOPICS_FILE) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith("#"):
+                current = line.lstrip("#").strip()
+                topics[current] = []
+            elif current:
+                topics[current].append(line)
+    return topics
+
+TOPICS = load_topics()
+
+class TextOnly(HTMLParser):
+    """Turns an article's HTML into plain text: keep paragraphs, drop tables/citations."""
+    SKIP = {"style", "script", "table", "sup", "figure", "head"}
+    BLOCK = {"p", "li", "h1", "h2", "h3", "h4", "br", "div"}
+    def __init__(self):
+        super().__init__()
+        self.parts, self.skip = [], 0
+    def handle_starttag(self, tag, attrs):
+        if tag in self.SKIP:
+            self.skip += 1
+        elif tag in self.BLOCK and not self.skip:
+            self.parts.append("\n")
+            if tag == "li":
+                self.parts.append("• ")
+    def handle_endtag(self, tag):
+        if tag in self.SKIP and self.skip:
+            self.skip -= 1
+        elif tag in self.BLOCK and not self.skip:
+            self.parts.append("\n")
+    def handle_data(self, data):
+        if not self.skip:
+            self.parts.append(data)
+
+def html_to_text(html):
+    p = TextOnly()
+    p.feed(html)
+    paras = [" ".join(chunk.split()) for chunk in "".join(p.parts).split("\n")]
+    return "\n".join(x for x in paras if x)
+
+def wrap(text, fnt, width):
+    """Greedy word wrap by pixel width (proportional font: W is wider than i)."""
+    lines = []
+    for para in text.split("\n"):
+        line = ""
+        for word in para.split():
+            test = (line + " " + word).strip()
+            if fnt.getlength(test) <= width:
+                line = test
+            else:
+                if line:
+                    lines.append(line)
+                line = word
+        lines.append(line)
+        lines.append("")                      # blank line between paragraphs
+    return lines
+
+class Wiki:
+    def __init__(self):
+        self.zim = None
+        self.mode = "topics"                  # topics -> articles -> reading
+        self.sel, self.top = 0, 0
+        self.topic, self.title, self.lines = None, "", []
+        self.loading = False
+
+    def items(self):
+        if self.mode == "topics":
+            return list(TOPICS) + ["Search... (soon)"]
+        return ["< back"] + TOPICS[self.topic]
+
+    def draw(self, d, s):
+        if self.mode == "reading":
+            header(d, self.title[:24])
+            for i, line in enumerate(self.lines[self.top:self.top + 8]):
+                d.text((10, 36 + i * 21), line, font=SMALL, fill=FG)
+            footer(d, "UP/DOWN scroll, MID back")
+            return
+        header(d, "Wiki" if self.mode == "topics" else self.topic)
+        if self.loading:
+            d.text((W // 2, 100), "loading...", font=MED, fill=DIM, anchor="ma")
+            return
+        items = self.items()
+        start = max(0, self.sel - 5)          # scroll the list so the selection stays visible
+        for i, name in enumerate(items[start:start + 7]):
+            idx, y = start + i, 36 + i * 24
+            if idx == self.sel:
+                d.rounded_rectangle((6, y - 2, W - 6, y + 21), radius=5, fill=(40, 40, 40))
+            d.text((14, y), name, font=SMALL, fill=ACCENT if idx == self.sel else FG)
+        footer(d, "UP/DOWN pick, MID open")
+
+    def press(self, btn):
+        if self.loading:
+            return
+        if self.mode == "reading":
+            if btn == "up":
+                self.top = max(0, self.top - 6)
+            elif btn == "down":
+                self.top = min(max(0, len(self.lines) - 8), self.top + 6)
+            elif btn == "mid":
+                self.mode = "articles"
+            return
+        n = len(self.items())
+        if btn == "up":
+            self.sel = (self.sel - 1) % n
+        elif btn == "down":
+            self.sel = (self.sel + 1) % n
+        elif btn == "mid":
+            choice = self.items()[self.sel]
+            if self.mode == "topics":
+                if choice.startswith("Search"):
+                    show_toast("keyboard coming next")
+                else:
+                    self.topic, self.mode, self.sel = choice, "articles", 0
+            elif choice == "< back":
+                self.mode, self.sel = "topics", list(TOPICS).index(self.topic)
+            else:
+                self.open_article(choice)
+
+    def find(self, title):
+        from libzim.reader import Archive
+        from libzim.search import Query, Searcher
+        if self.zim is None:
+            self.zim = Archive(WIKI_FILE)
+        try:
+            return self.zim.get_entry_by_title(title)     # fast: binary search on sorted titles
+        except Exception:
+            hits = list(Searcher(self.zim).search(Query().set_query(title)).get_results(0, 10))
+            if not hits:
+                return None
+            hit = next((h for h in hits if h.title.lower() == title.lower()), hits[0])
+            return self.zim.get_entry_by_path(hit.path)
+
+    def open_article(self, title):
+        self.loading = True
+        redraw.set()
+        try:
+            entry = self.find(title)
+            if entry is None:
+                show_toast("not found")
+                return
+            while entry.is_redirect:          # e.g. "CPR" -> "Cardiopulmonary resuscitation"
+                entry = entry.get_redirect_entry()
+            html = bytes(entry.get_item().content).decode("utf-8", "replace")
+            self.title = entry.title
+            self.lines = wrap(html_to_text(html), SMALL, W - 20)
+            self.top, self.mode = 0, "reading"
+        except Exception as e:
+            print("wiki error:", e)
+            show_toast("wiki error")
+        finally:
+            self.loading = False
+            redraw.set()
+
+screens = [Home(), Messages(), Nav(), Weather(), Wiki()]
 current = 0
 
 def move(step):
