@@ -6,6 +6,7 @@ from html.parser import HTMLParser
 from PIL import Image, ImageDraw, ImageFont
 from gpiozero import Button
 import display
+from texmath import tex_to_text
 
 W, H = 320, 240
 FG, DIM, ACCENT, WARN = (255, 255, 255), (130, 130, 130), (80, 220, 170), (255, 160, 40)
@@ -434,7 +435,29 @@ class TextOnly(HTMLParser):
     def __init__(self):
         super().__init__()
         self.parts, self.skip = [], 0
+        self.math_pending = False    # inside a formula wrapper that hasn't shown a <math> yet
+    def formula(self, tex, block):
+        text = tex_to_text(tex)
+        self.parts.append(f"\n{text}\n" if block or "\n" in text else text)
     def handle_starttag(self, tag, attrs):
+        # Formulas: Wikipedia sends each one as hidden MathML (<math>, whose text
+        # is a jumble of tokens) + a fallback <img>. Both carry the TeX source in
+        # alttext/alt, so convert that and skip the rest.
+        if tag == "math":
+            if not self.skip:
+                a = dict(attrs)
+                self.formula(a.get("alttext", ""), a.get("display") == "block")
+            self.math_pending = False
+            self.skip += 1               # ignore everything inside <math>
+            return
+        if tag == "span" and "mwe-math-element" in (dict(attrs).get("class") or ""):
+            self.math_pending = True
+        if tag == "img" and "mwe-math-fallback" in (dict(attrs).get("class") or ""):
+            if self.math_pending and not self.skip:          # image only, no <math>
+                a = dict(attrs)
+                self.formula(a.get("alt", ""), "block" in a.get("class", ""))
+            self.math_pending = False
+            return
         if tag in self.SKIP:
             self.skip += 1
         elif tag in self.BLOCK and not self.skip:
@@ -442,6 +465,9 @@ class TextOnly(HTMLParser):
             if tag == "li":
                 self.parts.append("• ")
     def handle_endtag(self, tag):
+        if tag == "math":
+            self.skip = max(0, self.skip - 1)
+            return
         if tag in self.SKIP and self.skip:
             self.skip -= 1
         elif tag in self.BLOCK and not self.skip:
@@ -450,10 +476,13 @@ class TextOnly(HTMLParser):
         if not self.skip:
             self.parts.append(data)
 
+INVISIBLE = dict.fromkeys(map(ord, "\u00ad\u200b\u200c\u200d\u2060\ufeff"))  # zero-width chars: DejaVu draws them as boxes
+
 def html_to_text(html):
     p = TextOnly()
     p.feed(html)
-    paras = [" ".join(chunk.split()) for chunk in "".join(p.parts).split("\n")]
+    text = "".join(p.parts).translate(INVISIBLE)
+    paras = [" ".join(chunk.split()) for chunk in text.split("\n")]
     return "\n".join(x for x in paras if x)
 
 def wrap(text, fnt, width):
