@@ -110,22 +110,29 @@ def txt(d, xy, text, size=16, weight="Regular", color=WHITE, anchor="l"):
     draw_text(d, (x, y), text, f, color)
 
 def wrap(text, f, width):
-    """Greedy word wrap by pixel width. Lines starting with \\x01 are section headings."""
+    """Greedy word wrap by pixel width. Lines starting with \\x01 are section headings.
+    Each word is measured once and a line's width is the sum of its words + spaces
+    (ignoring kerning across the space). Re-measuring the whole growing line for every
+    word made long articles take seconds: that's words x line length work."""
+    space = f.getlength(" ")
+    widths = {}
     lines = []
     for para in text.split("\n"):
         if para.startswith("\x01"):
             lines += ["", para]                      # heading: a gap above, no wrapping
             continue
-        line = ""
+        line, w = [], 0.0
         for word in para.split():
-            test = (line + " " + word).strip()
-            if text_width(test, f) <= width:
-                line = test
+            ww = widths.get(word)
+            if ww is None:
+                ww = widths[word] = text_width(word, f)
+            if line and w + space + ww > width:
+                lines.append(" ".join(line))
+                line, w = [word], ww
             else:
-                if line:
-                    lines.append(line)
-                line = word
-        lines.append(line)
+                w += (space if line else 0) + ww
+                line.append(word)
+        lines.append(" ".join(line))
         lines.append("")
     return lines
 
@@ -393,11 +400,11 @@ def page_dots(d, x, y0, y1, n, start, total):
     for k in range(pages):
         dot(d, (x, y0 + k * step), 2, WHITE if k == cur else DARK)
 
-def draw_wiki_list(img, d, heading, items, sel, loading=False, empty="Nothing here"):
+def draw_wiki_list(img, d, heading, items, sel, loading=False, empty="Nothing here", loading_text="Loading…"):
     title(img, d, fit(heading, font(18, "SemiBold"), W - 90))
     if loading:
         icon(img, (W // 2, 108), "search", 36, GRAY)
-        txt(d, (W // 2, 134), "Loading…", 16, "Medium", GRAY, "m")
+        txt(d, (W // 2, 134), loading_text, 16, "Medium", GRAY, "m")
         return
     if not items:
         txt(d, (W // 2, 104), empty, 16, "Medium", GRAY, "m")
@@ -405,11 +412,16 @@ def draw_wiki_list(img, d, heading, items, sel, loading=False, empty="Nothing he
         return
     n = 6
     start = max(0, min(sel - 2, len(items) - n))
-    for i, name in enumerate(items[start:start + n]):
+    for i, item in enumerate(items[start:start + n]):
+        name, tag = item if isinstance(item, (tuple, list)) else (item, "")
         idx, y = start + i, 50 + i * 28
         on = idx == sel
         f = font(17 if on else 16, "SemiBold" if on else "Medium")
-        draw_text(d, (16, y), fit(name, f, W - 50), f, WHITE if on else DARK)
+        tw = 0
+        if tag:                                       # which pack it's from, right-aligned
+            tw = text_width(tag, font(12, "Medium")) + 10
+            txt(d, (W - 26, y + 4), tag, 12, "Medium", GRAY if on else DARK, "r")
+        draw_text(d, (16, y), fit(name, f, W - 50 - tw), f, WHITE if on else DARK)
     page_dots(d, W - 12, 56, 200, n, start, len(items))
     hint(d, "◂ back     ▴▾ choose     MID open")
 
@@ -487,7 +499,7 @@ def draw_boot(img, d, results, done=False):
     """results: [(name, ok, detail)], one per check finished so far."""
     txt(d, (16, 12), "Self-test", 18, "SemiBold", WHITE)
     for i, (name, ok, detail) in enumerate(results):
-        y = 46 + i * 22
+        y = 42 + i * 20
         if ok:
             icon(img, (24, y + 9), "check", 16, GRAY)
         else:
@@ -496,7 +508,7 @@ def draw_boot(img, d, results, done=False):
         txt(d, (124, y + 1), fit(detail, font(14), W - 140), 14, "Regular", GRAY if ok else RED)
     if done:
         fails = sum(not ok for _, ok, _ in results)
-        y = 46 + len(results) * 22 + 8
+        y = 42 + len(results) * 20 + 6
         txt(d, (16, y), "Ready" if not fails else f"Ready, {fails} problem{'s' if fails > 1 else ''}",
             16, "SemiBold", WHITE if not fails else RED)
 

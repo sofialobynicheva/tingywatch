@@ -4,9 +4,8 @@
 # Screens sit on a stack, like pages you open on top of each other:
 #   Face -> Grid -> an app -> its sub-screens (thread, reply picker)
 # MID opens something new (push), LEFT goes back one (pop). Drawing is all in ui.py.
-import itertools, math, os, re, socket, subprocess, sys, threading, time
+import itertools, json, math, os, socket, subprocess, sys, threading, time
 from collections import deque
-from html.parser import HTMLParser
 from PIL import Image, ImageDraw
 from gpiozero import Button
 import display, ui
@@ -14,7 +13,6 @@ import display, ui
 # Under systemd, stdout is a pipe, so Python buffers prints in 8 KB blocks and log lines
 # show up minutes late (or never). Line buffering sends each line to the journal right away.
 sys.stdout.reconfigure(line_buffering=True)
-from texmath import tex_to_text
 
 W, H = ui.W, ui.H
 REPLIES = ["OK", "On my way", "Where are you?", "Need help", "All good"]
@@ -227,16 +225,30 @@ def mesh_thread():
     def on_lost(interface):
         lost.set()
 
+    class TCP(meshtastic.tcp_interface.TCPInterface):
+        """Fix for a bug in meshtastic 2.6.0: when meshtasticd closes the connection
+        (it allows ONE API client and drops the old one when a new one connects, or it
+        restarted), recv() returns b"" forever. The library's reader loop treats that as
+        "no data yet" and spins at 100% CPU without ever reporting the connection lost.
+        Empty bytes from a blocking socket can only mean the other side hung up, so turn
+        it into an error: the library then cleans up and publishes connection.lost."""
+        def _readBytes(self, length):
+            b = super()._readBytes(length)
+            if b == b"":
+                raise ConnectionResetError("meshtasticd closed the connection")
+            return b
+
     pub.subscribe(on_text, "meshtastic.receive.text")
     pub.subscribe(on_lost, "meshtastic.connection.lost")
     while True:
         try:
             lost.clear()
-            iface = meshtastic.tcp_interface.TCPInterface("localhost")
+            iface = TCP("localhost")
             with lock: state["mesh"] = "ok"
             lost.wait()                   # sleep until the connection drops
         except Exception as e:
             print("mesh error:", e)
+        print("mesh: disconnected, reconnecting in 5 s")
         with lock: state["mesh"] = "offline"
         try: iface.close()
         except Exception: pass
@@ -419,7 +431,7 @@ class ReplyPicker:
             show_toast("Send failed")
 
 class Music:
-    """Empty until Bluetooth (step 6, Apple Media Service) gives it something to show."""
+    """Empty until Bluetooth (step 7, Apple Media Service) gives it something to show."""
     stays = True                                     # idle timeout leaves it open
     def draw(self, img, d, s):
         ui.draw_music(img, d)
@@ -474,9 +486,8 @@ class Compass:
             save_floats(CAL_FILE, mag_cal["offset"])
             show_toast("Compass calibrated")
 
-# ---------- offline Wikipedia ----------
-WIKI_FILE = os.path.expanduser("~/wiki/wikipedia_en_all_mini_2026-09.zim")
-TOPICS_FILE = os.path.expanduser("~/tingywatch/wiki_topics.txt")
+# ---------- offline library (the work happens in wiki.py, a separate process) ----------
+TOPICS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wiki_topics.txt")
 
 def load_topics():
     """'# Category' lines start a section; every other line is an article title."""
@@ -495,125 +506,64 @@ def load_topics():
 
 TOPICS = load_topics()
 
-class TextOnly(HTMLParser):
-    """Turns an article's HTML into plain text: keep paragraphs, drop tables/citations.
-    Section headings come out as lines starting with \\x01, which ui.wrap keeps whole."""
-    SKIP = {"style", "script", "table", "sup", "figure", "head", "h1"}   # h1 = the title, already in the header
-    BLOCK = {"p", "li", "h2", "h3", "h4", "br", "div"}
-    NOISE = {"hatnote", "shortdescription", "dablink"}   # "X redirects here", "For other uses..."
-    HEAD = {"h2", "h3", "h4"}
+class WikiClient:
+    """Talks to the wiki.py worker over pipes: one JSON line out, one JSON line back.
+    ask() returns at once; the answer arrives later on the reader thread, which calls
+    the callback and wakes the main loop. Starts (or restarts) the worker as needed."""
     def __init__(self):
-        super().__init__()
-        self.parts, self.skip = [], 0
-        self.divs = []               # per open <div>: is it a hatnote we're skipping?
-        self.math_pending = False    # inside a formula wrapper that hasn't shown a <math> yet
-    def formula(self, tex, block):
-        text = tex_to_text(tex)
-        self.parts.append(f"\n{text}\n" if block or "\n" in text else text)
-    def handle_starttag(self, tag, attrs):
-        # Formulas: Wikipedia sends each one as hidden MathML (<math>, whose text
-        # is a jumble of tokens) + a fallback <img>. Both carry the TeX source in
-        # alttext/alt, so convert that and skip the rest.
-        if tag == "math":
-            if not self.skip:
-                a = dict(attrs)
-                self.formula(a.get("alttext", ""), a.get("display") == "block")
-            self.math_pending = False
-            self.skip += 1               # ignore everything inside <math>
-            return
-        if tag == "span" and "mwe-math-element" in (dict(attrs).get("class") or ""):
-            self.math_pending = True
-        if tag == "img" and "mwe-math-fallback" in (dict(attrs).get("class") or ""):
-            if self.math_pending and not self.skip:          # image only, no <math>
-                a = dict(attrs)
-                self.formula(a.get("alt", ""), "block" in a.get("class", ""))
-            self.math_pending = False
-            return
-        if tag == "div":
-            noise = bool(self.NOISE & set((dict(attrs).get("class") or "").split()))
-            self.divs.append(noise)
-            self.skip += noise
-        if tag in self.SKIP:
-            self.skip += 1
-        elif tag in self.BLOCK and not self.skip:
-            self.parts.append("\n")
-            if tag in self.HEAD:
-                self.parts.append("\x01")
-            if tag == "li":
-                self.parts.append("• ")
-    def handle_endtag(self, tag):
-        if tag == "math":
-            self.skip = max(0, self.skip - 1)
-            return
-        if tag == "div" and self.divs and self.divs.pop():
-            self.skip = max(0, self.skip - 1)
-        if tag in self.SKIP and self.skip:
-            self.skip -= 1
-        elif tag in self.BLOCK and not self.skip:
-            self.parts.append("\n")
-    def handle_data(self, data):
-        if not self.skip:
-            self.parts.append(data)
+        self.proc, self.ids, self.waiting = None, itertools.count(1), {}
+        self.ready = threading.Event()
+        self.sources = []
+        self.wlock = threading.Lock()
 
-INVISIBLE = dict.fromkeys(map(ord, "\u00ad\u200b\u200c\u200d\u2060\ufeff"))  # zero-width chars: fonts draw them as boxes
+    def start(self):
+        with self.wlock:
+            if self.proc and self.proc.poll() is None:
+                return
+            self.ready.clear()
+            here = os.path.dirname(os.path.abspath(__file__))
+            self.proc = subprocess.Popen([sys.executable, os.path.join(here, "wiki.py")],
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         text=True, bufsize=1, cwd=here)
+            threading.Thread(target=self.read, args=(self.proc,), daemon=True).start()
 
-def html_to_text(html):
-    p = TextOnly()
-    p.feed(html)
-    text = "".join(p.parts).translate(INVISIBLE)
-    paras = [" ".join(chunk.split()).replace("\x01 ", "\x01") for chunk in text.split("\n")]
-    return "\n".join(x for x in paras if x and x != "\x01")
-
-# ---------- typo fixing ("did you mean") ----------
-_vocab = None                     # word length -> set of known words
-
-def vocab():
-    global _vocab
-    if _vocab is None:
-        words = set()
-        for path in ("/usr/share/dict/words", TOPICS_FILE):
+    def read(self, proc):
+        for line in proc.stdout:
             try:
-                with open(path) as f:
-                    for line in f:
-                        words.update(re.findall(r"[a-z0-9]+", line.lower()))
-            except FileNotFoundError:
-                pass
-        _vocab = {}
-        for w in words:
-            _vocab.setdefault(len(w), set()).add(w)
-    return _vocab
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get("ready"):
+                self.sources = msg.get("sources", [])
+                self.ready.set()
+                continue
+            cb = self.waiting.pop(msg.get("id"), None)
+            if cb:
+                try:
+                    cb(msg)
+                except Exception as e:
+                    print("wiki callback error:", type(e).__name__, e)
+                redraw.set()
+        print("wiki worker exited")                  # it'll be restarted on the next ask()
+        for cb in list(self.waiting.values()):
+            cb({"error": "Library restarted"})
+        self.waiting.clear()
+        redraw.set()
 
-def edit_distance(a, b, limit=2):
-    """Levenshtein distance by dynamic programming; gives up early past `limit`."""
-    prev = list(range(len(b) + 1))
-    for i, ca in enumerate(a, 1):
-        cur = [i]
-        for j, cb in enumerate(b, 1):
-            cur.append(min(prev[j] + 1,                 # delete a letter
-                           cur[j - 1] + 1,              # insert a letter
-                           prev[j - 1] + (ca != cb)))   # swap a letter (free if they match)
-        if min(cur) > limit:
-            return limit + 1
-        prev = cur
-    return prev[-1]
+    def ask(self, callback, **req):
+        self.start()
+        rid = next(self.ids)
+        self.waiting[rid] = callback
+        try:
+            with self.wlock:
+                self.proc.stdin.write(json.dumps(dict(req, id=rid)) + "\n")
+                self.proc.stdin.flush()
+        except OSError:
+            self.waiting.pop(rid, None)
+            callback({"error": "Library not running"})
+        return rid
 
-def correct_word(w):
-    v = vocab()
-    if len(w) <= 2 or w in v.get(len(w), ()):
-        return w                                    # short, or already a real word
-    limit = 1 if len(w) <= 4 else 2
-    best, best_d = w, limit + 1
-    for n in range(len(w) - limit, len(w) + limit + 1):
-        for cand in v.get(n, ()):
-            d = edit_distance(w, cand, limit)
-            if d < best_d:
-                best, best_d = cand, d
-                if d == 1:
-                    return best                     # can't beat 1 for a non-word
-    return best
-
-def correct_query(q):
-    return " ".join(correct_word(w) for w in q.split())
+library = WikiClient()
 
 KEYS = [list("ABCDEFGHIJ"), list("KLMNOPQRST"), list("UVWXYZ0123"),
         ["4", "5", "6", "7", "8", "9", "spc", "del", "go", "esc"]]
@@ -621,55 +571,39 @@ READER_LINES = 8                  # lines per screen in the reader
 
 class Wiki:
     """One screen with its own levels: topics -> articles -> reading, and
-    topics -> keyboard -> results -> reading. LEFT goes up one level."""
+    topics -> keyboard -> results -> reading. LEFT goes up one level
+    (and cancels a search or article that's still loading)."""
     def __init__(self):
-        self.zim = None
         self.mode = "topics"       # topics/articles/keyboard/results/reading
         self.sel, self.top = 0, 0
-        self.topic, self.title, self.lines = None, "", []
+        self.topic, self.title, self.src, self.lines = None, "", "", []
         self.query, self.shown_query, self.kr, self.kc, self.results = "", "", 0, 0, []
         self.back = "articles"     # where LEFT goes from an article
-        self.loading = False
+        self.pending = None        # id of the request we're waiting for (None = not loading)
+
+    @property
+    def loading(self):
+        return self.pending is not None
 
     @property
     def stays(self):               # idle timeout leaves an open article alone
         return self.mode == "reading"
 
     def wants_lr(self):
-        return self.mode == "keyboard"   # keyboard takes over left/right (and repeats them)
-
-    def archive(self):
-        if self.zim is None:
-            from libzim.reader import Archive
-            self.zim = Archive(WIKI_FILE)
-        return self.zim
-
-    def search(self, q, n=20):
-        from libzim.search import Query, Searcher
-        hits = Searcher(self.archive()).search(Query().set_query(q)).get_results(0, n)
-        return [(h.title, h.path) for h in hits]
-
-    def find(self, title):
-        try:
-            return self.archive().get_entry_by_title(title)   # binary search on sorted titles
-        except Exception:
-            hits = self.search(title, 10)
-            if not hits:
-                return None
-            t, p = next((h for h in hits if h[0].lower() == title.lower()), hits[0])
-            return self.archive().get_entry_by_path(p)
+        return self.mode == "keyboard" and not self.loading   # keyboard takes over left/right
 
     def items(self):
         if self.mode == "topics":
             return list(TOPICS) + ["Search…"]
         if self.mode == "results":
-            return [t for t, _ in self.results]
+            return [(t, src) for t, src, _ in self.results]
         return TOPICS[self.topic]
 
     # ---------- drawing ----------
     def draw(self, img, d, s):
         if self.loading:
-            ui.draw_wiki_list(img, d, "Wiki", [], 0, loading=True)
+            ui.draw_wiki_list(img, d, "Wiki", [], 0, loading=True,
+                              loading_text="Loading…" if library.ready.is_set() else "Opening library…")
         elif self.mode == "reading":
             ui.draw_reader(img, d, self.title, self.lines, self.top, READER_LINES)
         elif self.mode == "keyboard":
@@ -681,6 +615,8 @@ class Wiki:
     # ---------- buttons ----------
     def press(self, btn):
         if self.loading:
+            if btn == "left":
+                self.pending = None                  # cancel: its answer will be ignored
             return True
         if self.mode == "reading":
             if btn == "up":
@@ -713,10 +649,9 @@ class Wiki:
                 else:
                     self.topic, self.mode, self.sel = choice, "articles", 0
             elif self.mode == "results":
-                path = self.results[self.sel][1]
-                self.open(lambda: self.archive().get_entry_by_path(path), back="results")
+                self.open(back="results", ref=self.results[self.sel][2])
             else:
-                self.open(lambda: self.find(choice), back="articles")
+                self.open(back="articles", title=choice)
         return True
 
     def press_key(self, btn):
@@ -745,47 +680,34 @@ class Wiki:
         if not self.query.strip():
             show_toast("Type something first")
             return
-        self.loading = True
-        redraw.set()
-        try:
-            self.shown_query = self.query
-            results = self.search(self.query)
-            fixed = correct_query(self.query)
-            if fixed != self.query:                  # likely typo: search the fix too
-                better = self.search(fixed)
-                seen = {p for _, p in better}
-                results = better + [r for r in results if r[1] not in seen]
-                self.shown_query = fixed
-                show_toast("Did you mean: " + fixed)
-            self.results = results[:20]
-            self.mode, self.sel = "results", 0
-        except Exception as e:
-            print("search error:", e)
-            show_toast("Search error")
-        finally:
-            self.loading = False
-            redraw.set()
-
-    def open(self, get_entry, back):
-        self.loading = True
-        redraw.set()
-        try:
-            entry = get_entry()
-            if entry is None:
-                show_toast("Not found")
+        q = self.query
+        def done(msg, rid=None):
+            if self.pending != rid:
+                return                               # cancelled, or an older request
+            self.pending = None
+            if "error" in msg:
+                show_toast(msg["error"])
                 return
-            while entry.is_redirect:          # e.g. "CPR" -> "Cardiopulmonary resuscitation"
-                entry = entry.get_redirect_entry()
-            html = bytes(entry.get_item().content).decode("utf-8", "replace")
-            self.title = entry.title
-            self.lines = ui.wrap(html_to_text(html), ui.font(15), W - 32)
+            self.results = msg["results"]
+            self.shown_query = msg.get("fixed") or q
+            if msg.get("fixed"):
+                show_toast("Did you mean: " + msg["fixed"])
+            self.mode, self.sel = "results", 0
+        rid = library.ask(lambda m: done(m, rid), op="search", q=q)
+        self.pending = rid
+
+    def open(self, back, **req):
+        def done(msg, rid=None):
+            if self.pending != rid:
+                return
+            self.pending = None
+            if "error" in msg:
+                show_toast(msg["error"])
+                return
+            self.title, self.src, self.lines = msg["title"], msg["src"], msg["lines"]
             self.top, self.mode, self.back = 0, "reading", back
-        except Exception as e:
-            print("wiki error:", e)
-            show_toast("Wiki error")
-        finally:
-            self.loading = False
-            redraw.set()
+        rid = library.ask(lambda m: done(m, rid), op="open", **req)
+        self.pending = rid
 
 # ---------- buttons ----------
 perf = {"press_t": 0.0, "lat": [], "t0": time.monotonic(), "cpu0": time.process_time(), "drawn": 0, "sent": 0,
@@ -916,8 +838,21 @@ def check_gps(i2c):
     return found, "found at 0x10" if found else "not found at 0x10"
 
 def check_mesh():
-    with socket.create_connection(("localhost", 4403), timeout=2):
-        return True, "port 4403 open"
+    """meshtasticd is listening for the app. Don't connect to test it: it allows one
+    API client and would kick whoever is connected (e.g. a running copy of this app)."""
+    out = subprocess.run(["ss", "-Hltn", "sport = :4403"], capture_output=True, text=True, timeout=3).stdout
+    return bool(out.strip()), "listening on 4403" if out.strip() else "not listening on 4403"
+
+def check_library():
+    """Packs are in ~/wiki and the wiki.py worker is running. Don't wait for it to finish
+    opening them: libzim reads ~130 MB of index per big pack, 10-15 s in the background."""
+    import glob
+    n = len(glob.glob(os.path.expanduser("~/wiki/*.zim")))
+    if not n:
+        return False, "no .zim files in ~/wiki"
+    if library.proc.poll() is not None:
+        return False, "worker crashed"
+    return True, f"{n} pack{'s' if n != 1 else ''}, opening in background"
 
 def check_wifi():
     ip = subprocess.run(["ip", "-4", "-o", "addr", "show", "wlan0"], capture_output=True, text=True).stdout
@@ -937,10 +872,11 @@ def boot_selftest():
     i2c = None
     checks = [("Display", lambda: (True, "ST7789 320×240")),
               ("Radio", check_radio),
-              ("BME280", lambda: check_bme(i2c)),
-              ("Compass", lambda: check_compass(i2c)),
-              ("GPS", lambda: check_gps(i2c)),
+              ("BME280", lambda: check_bme(i2c) if i2c else (False, "I2C unavailable")),
+              ("Compass", lambda: check_compass(i2c) if i2c else (False, "I2C unavailable")),
+              ("GPS", lambda: check_gps(i2c) if i2c else (False, "I2C unavailable")),
               ("Mesh", check_mesh),
+              ("Library", check_library),
               ("WiFi", check_wifi)]
     try:
         import board
@@ -977,6 +913,7 @@ def boot_selftest():
 
 # ---------- main loop ----------
 display.init()
+library.start()                   # opens the packs while the self-test runs
 push(Face())
 boot_selftest()
 threading.Thread(target=sensor_thread, daemon=True).start()

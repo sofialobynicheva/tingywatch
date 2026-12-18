@@ -93,3 +93,18 @@ It must contain the same topic as `~/.tingy_topic` on the Mac. To copy it over f
 `ssh sofialoby@tingywatch.local 'umask 077; cat > ~/tingywatch/data/ntfy_topic' < ~/.tingy_topic`
 Mac side: `mac/tingy_notify.py` is registered as a Claude Code `Stop` hook and a `Notification`
 hook (matcher `permission_prompt`) in `~/.claude/settings.json`, and `tingy "msg"` in `~/.zshrc` calls it.
+
+## 12. Offline library (wiki packs)
+```
+sudo apt install -y wamerican        # word list for "did you mean"
+venv/bin/pip install libzim          # 3.x, bundles libzim 9.8
+mkdir -p ~/wiki
+nohup sh ~/tingywatch/wiki_packs.sh > ~/wiki/packs.log 2>&1 &   # on wall power; ~24 GB, a few hours
+tail -f ~/wiki/packs.log
+```
+- `wiki_packs.sh` lists the packs (Kiwix ZIM files), downloads each as `.zim.part` with
+  `wget -c` (resumes), and renames it to `.zim` only after its SHA-256 matches Kiwix's.
+  Packs Kiwix replaced with newer versions: change the dates in the list
+  (see https://download.kiwix.org/zim/).
+- The app's `wiki.py` worker opens every `~/wiki/*.zim` when it starts. Restart the app after
+  adding packs: `sudo systemctl restart tingywatch`.
