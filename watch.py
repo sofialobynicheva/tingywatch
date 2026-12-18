@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 # TingyWatch app: background threads collect data, the main loop draws the current screen.
-import math, os, re, subprocess, threading, time
+import math, os, re, subprocess, sys, threading, time
 from collections import deque
 from html.parser import HTMLParser
 from PIL import Image, ImageDraw, ImageFont
 from gpiozero import Button
 import display
+
+# Under systemd, stdout is a pipe, so Python buffers prints in 8 KB blocks and log lines
+# show up minutes late (or never). Line buffering sends each line to the journal right away.
+sys.stdout.reconfigure(line_buffering=True)
 from texmath import tex_to_text
 
 W, H = 320, 240
@@ -169,12 +173,21 @@ def sensor_thread():
     acc = adafruit_lsm303_accel.LSM303_Accel(i2c)
     mag = adafruit_lis2mdl.LIS2MDL(i2c)
     gps = adafruit_gps.GPS_GtopI2C(i2c)
+    # Normal mode: the BME280 measures by itself in the background, so a read just
+    # fetches the latest result. In the default (sleep/forced) mode every read starts a
+    # measurement and waits ~40 ms for it, which held up the compass 125 ms every second.
+    bme.mode = adafruit_bme280.MODE_NORMAL
     load_history()
     last_fast = last_slow = 0
     hx = hy = None
     while True:
         try:
-            gps.update()
+            # The GPS makes a few sentences per second, and update() parses one.
+            # Read until it has nothing new (max 10) 5 times a second, instead of
+            # polling 20 times a second whether there's anything there or not.
+            for _ in range(10):
+                if not gps.update():
+                    break
             now = time.monotonic()
             if now - last_fast >= 0.2:                 # compass: 5 times per second
                 last_fast = now
@@ -201,7 +214,7 @@ def sensor_thread():
                     state.update(reading)
         except Exception as e:                         # one bad I2C read shouldn't kill the thread
             print("sensor error:", e)
-        time.sleep(0.05)
+        time.sleep(max(0.02, last_fast + 0.2 - time.monotonic()))   # next 0.2 s tick (min 20 ms, so errors can't spin)
 
 def mesh_thread():
     global iface
@@ -750,12 +763,18 @@ class Wiki:
 screens = [Home(), Messages(), Nav(), Weather(), Wiki()]
 current = 0
 
+def mark_press():
+    if not perf.get("press_t"):
+        perf["press_t"] = time.perf_counter()     # the next frame sent will close this
+
 def move(step):
     global current
+    mark_press()
     current = (current + step) % len(screens)
     redraw.set()
 
 def press(btn):
+    mark_press()
     try:
         screens[current].press(btn)
     except Exception as e:
@@ -784,7 +803,9 @@ def repeating(button, action, delay=0.4, rate=0.12):
             time.sleep(rate)
     button.when_pressed = lambda: threading.Thread(target=run, daemon=True).start()
 
-btns = {pin: Button(pin, bounce_time=0.05) for pin in (5, 6, 12, 26)}
+# bounce_time is a "must stay steady this long" filter in lgpio: it delays EVERY
+# press and release by that much. Joystick contacts settle in well under 5 ms.
+btns = {pin: Button(pin, bounce_time=0.01) for pin in (5, 6, 12, 26)}
 repeating(btns[5], lambda: press("up") or True)
 repeating(btns[6], lambda: press("down") or True)
 repeating(btns[12], lambda: side("left", -1))
@@ -793,7 +814,26 @@ repeating(btns[26], lambda: side("right", 1))
 # MID: short press = this screen's action, hold 3 s = safe shutdown
 shutting_down = False
 mid_was_held = False
-mid = Button(24, bounce_time=0.05, hold_time=3)
+mid = Button(24, bounce_time=0.01, hold_time=3)
+
+mid_down_at = 0.0               # when MID went down (0 = it's up)
+
+def mid_pressed():
+    global mid_down_at
+    mid_down_at = time.monotonic()
+    mark_press()
+    redraw.set()                      # show the press NOW, even though we act on release
+
+def draw_mid_feedback(d):
+    """While MID is down: a bar along the bottom that fills over the 3 s hold.
+    A tap shows a sliver of it, which says 'got it' right away."""
+    if not mid_down_at or shutting_down:
+        return
+    frac = min(1.0, (time.monotonic() - mid_down_at) / 3)
+    d.rectangle((0, H - 4, W, H - 1), fill=(40, 40, 40))
+    d.rectangle((0, H - 4, max(8, int(W * frac)), H - 1), fill=WARN if frac > 0.33 else ACCENT)
+    if frac > 0.33:
+        d.text((W // 2, H - 8), "keep holding to shut down", font=TINY, fill=WARN, anchor="mb")
 
 def mid_held():
     global mid_was_held, shutting_down
@@ -804,12 +844,15 @@ def mid_held():
     subprocess.run(["sudo", "shutdown", "-h", "now"])
 
 def mid_released():
-    global mid_was_held
+    global mid_was_held, mid_down_at
+    mid_down_at = 0.0
+    redraw.set()
     if mid_was_held:
         mid_was_held = False
     else:
         press("mid")
 
+mid.when_pressed = mid_pressed
 mid.when_held = mid_held
 mid.when_released = mid_released
 
@@ -818,35 +861,90 @@ display.init()
 threading.Thread(target=sensor_thread, daemon=True).start()
 threading.Thread(target=mesh_thread, daemon=True).start()
 threading.Thread(target=ntfy_thread, daemon=True).start()
+perf = {"press_t": 0.0, "lat": [], "t0": time.monotonic(), "cpu0": time.process_time(), "drawn": 0, "sent": 0,
+        "bytes": 0, "draw_ms": 0.0, "show_ms": 0.0, "worst_ms": 0.0}
+
+def perf_log(draw_ms, show_ms, nbytes):
+    """Once a minute, one journal line: how many frames, how long they took, CPU use.
+    Any single frame over 150 ms gets its own line."""
+    p = perf
+    p["drawn"] += 1
+    p["sent"] += nbytes > 0
+    p["bytes"] += nbytes
+    p["draw_ms"] += draw_ms
+    p["show_ms"] += show_ms
+    p["worst_ms"] = max(p["worst_ms"], draw_ms + show_ms)
+    if draw_ms + show_ms > 150:
+        print(f"slow frame: draw {draw_ms:.0f} ms, show {show_ms:.0f} ms ({nbytes} B)")
+    secs = time.monotonic() - p["t0"]
+    if secs >= 60:
+        n = p["drawn"]
+        cpu = 100 * (time.process_time() - p["cpu0"]) / secs
+        print(f"perf: {n} frames drawn, {p['sent']} sent, {p['bytes'] / 1e3 / max(p['sent'], 1):.0f} kB/frame, "
+              f"draw {p['draw_ms'] / n:.0f} ms, show {p['show_ms'] / n:.0f} ms, "
+              f"worst {p['worst_ms']:.0f} ms, app CPU {cpu:.0f}%")
+        if p["lat"]:
+            lat = sorted(p["lat"])
+            print(f"perf: {len(lat)} presses, press->screen median {lat[len(lat) // 2]:.0f} ms, "
+                  f"worst {lat[-1]:.0f} ms (+10 ms debounce)")
+        perf.update(lat=[], t0=time.monotonic(), cpu0=time.process_time(), drawn=0, sent=0, bytes=0,
+                    draw_ms=0.0, show_ms=0.0, worst_ms=0.0)
+
+def screen_key(snapshot):
+    """Everything that can change what's on screen. Same key = same picture, so skip drawing.
+    The heading is rounded to the 1° the screen shows; otherwise sensor noise
+    would change the key every 0.2 s."""
+    s = dict(snapshot)
+    if s["heading"] is not None:
+        s["heading"] = round(s["heading"])
+    now = time.monotonic()
+    return (current, tuple(sorted((k, repr(v)) for k, v in s.items())), time.strftime("%H:%M"),
+            now < toast["until"] and toast["text"], now < banner["until"] and banner["text"])
+
+last_key, forced = None, True
 try:
     while True:
-        img = Image.new("RGB", (W, H), (0, 0, 0))
-        d = ImageDraw.Draw(img)
         with lock:
             if isinstance(screens[current], Messages):
                 state["unread"] = 0
             snapshot = dict(state)
         if shutting_down:
+            img = Image.new("RGB", (W, H), (0, 0, 0))
+            d = ImageDraw.Draw(img)
             d.text((W // 2, 90), "shutting down...", font=MED, fill=WARN, anchor="ma")
             d.text((W // 2, 130), "wait 15 s before unplugging", font=SMALL, fill=DIM, anchor="ma")
             display.show(img)
             redraw.wait(1)
             redraw.clear()
             continue
-        screens[current].draw(d, snapshot)
-        if time.monotonic() < toast["until"]:            # feedback popup
-            d.rounded_rectangle((30, 194, W - 30, 224), radius=10, fill=(45, 45, 45))
-            d.text((W // 2, 209), toast["text"], font=SMALL, fill=FG, anchor="mm")
-        if time.monotonic() < banner["until"]:           # notification banner
-            d.rounded_rectangle((8, 6, W - 8, 62), radius=12, fill=(30, 40, 60),
-                                outline=ACCENT, width=2)
-            d.text((20, 12), banner["title"], font=SMALL, fill=ACCENT)
-            d.text((20, 36), banner["text"][:32], font=SMALL, fill=FG)
-        for i in range(len(screens)):                      # page dots
-            x = W // 2 + (i - (len(screens) - 1) / 2) * 16
-            d.ellipse((x - 3, 229, x + 3, 235), fill=FG if i == current else DIM)
-        display.show(img)
-        redraw.wait(0.5)        # sleep 0.5 s, or wake early on a button press
+        key = screen_key(snapshot)
+        if forced or key != last_key or mid_down_at:     # something changed: draw
+            last_key = key
+            t0 = time.perf_counter()
+            img = Image.new("RGB", (W, H), (0, 0, 0))
+            d = ImageDraw.Draw(img)
+            screens[current].draw(d, snapshot)
+            if time.monotonic() < toast["until"]:            # feedback popup
+                d.rounded_rectangle((30, 194, W - 30, 224), radius=10, fill=(45, 45, 45))
+                d.text((W // 2, 209), toast["text"], font=SMALL, fill=FG, anchor="mm")
+            if time.monotonic() < banner["until"]:           # notification banner
+                d.rounded_rectangle((8, 6, W - 8, 62), radius=12, fill=(30, 40, 60),
+                                    outline=ACCENT, width=2)
+                d.text((20, 12), banner["title"], font=SMALL, fill=ACCENT)
+                d.text((20, 36), banner["text"][:32], font=SMALL, fill=FG)
+            for i in range(len(screens)):                      # page dots
+                x = W // 2 + (i - (len(screens) - 1) / 2) * 16
+                d.ellipse((x - 3, 229, x + 3, 235), fill=FG if i == current else DIM)
+            draw_mid_feedback(d)
+            t1 = time.perf_counter()
+            nbytes = display.show(img)
+            if perf["press_t"]:                               # button -> pixels on the glass
+                perf["lat"].append((time.perf_counter() - perf["press_t"]) * 1000)
+                perf["press_t"] = 0.0
+            perf_log((t1 - t0) * 1000, (time.perf_counter() - t1) * 1000, nbytes)
+        # Sleep until a button/event wakes us, or 0.5 s to look for state changes.
+        # While MID is down, tick fast so the hold bar fills smoothly.
+        forced = redraw.wait(0.05 if mid_down_at else 0.5)
         redraw.clear()
 except KeyboardInterrupt:
     pass

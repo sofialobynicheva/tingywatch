@@ -4,10 +4,10 @@
 # Commits happen on the Mac only. The Mac is the source of truth, and the watch
 # is just where the code runs. Never edit code on the watch.
 #
-# What gets copied: files git tracks (`git ls-files`), as they are right now on
-# the Mac, including edits you haven't committed. A brand-new file needs
-# `git add` before it's deployed. data/, venv/ and .git/ are never copied, and
-# nothing is deleted on the watch.
+# What gets copied: every file git knows about or would accept, as it is right
+# now on the Mac: tracked files (with uncommitted edits) plus new files that
+# .gitignore doesn't exclude, so a new file deploys before you've committed it.
+# data/, venv/ and .git/ are never copied, and nothing is deleted on the watch.
 #
 # Usage: ./deploy.sh            copy + restart
 #        ./deploy.sh --no-restart
@@ -16,7 +16,7 @@ WATCH=sofialoby@tingywatch.local
 cd "$(dirname "$0")"
 
 # Code only: skip the Mac-only folder.
-git ls-files | grep -v -E '^(data|venv|mac)/' \
+git ls-files --cached --others --exclude-standard | grep -v -E '^(data|venv|mac)/' \
   | tar -cf - -T - \
   | ssh "$WATCH" 'tar -xmf - -C ~/tingywatch'
 
