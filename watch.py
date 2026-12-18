@@ -30,9 +30,19 @@ redraw = threading.Event()      # set this to wake the main loop immediately
 iface = None
 toast = {"text": "", "until": 0.0}
 
+banner = {"title": "", "text": "", "until": 0.0}
+
 def show_toast(text):
     toast["text"], toast["until"] = text, time.monotonic() + 1.5
     redraw.set()
+
+def show_banner(title, text, secs=6):
+    banner.update(title=title, text=text, until=time.monotonic() + secs)
+    redraw.set()
+
+def buzz(pattern=(0.15, 0.1, 0.15)):
+    """Vibration motor goes here once it's wired (on, off, on... in seconds)."""
+    pass
 
 # ---------- pressure history -> 3-hour trend ----------
 history = deque()
@@ -225,6 +235,44 @@ def mesh_thread():
         except Exception: pass
         iface = None
         time.sleep(5)                     # then reconnect
+
+# ---------- notifications from the Mac (ntfy.sh) ----------
+NTFY_FILE = os.path.expanduser("~/tingywatch/data/ntfy_topic")
+
+def ntfy_thread():
+    """Keep one HTTP request open to ntfy.sh. It answers with one JSON line per event,
+    and sends "keepalive" lines (about every 45 s) so we can tell the link is alive.
+    If nothing arrives for 90 s the read times out, and we reconnect, asking with
+    since=<last id> for whatever we missed."""
+    import json, urllib.request
+    try:
+        with open(NTFY_FILE) as f:
+            topic = f.read().strip()
+    except OSError:
+        print("ntfy: no topic file, notifications off")
+        return
+    last_id, wait = None, 2
+    while True:
+        url = f"https://ntfy.sh/{topic}/json" + (f"?since={last_id}" if last_id else "")
+        try:
+            with urllib.request.urlopen(url, timeout=90) as stream:
+                for line in stream:
+                    wait = 2                          # connected: reset the backoff
+                    ev = json.loads(line)
+                    if ev.get("event") != "message":
+                        continue                      # "open" / "keepalive"
+                    last_id = ev.get("id", last_id)
+                    sender = ev.get("title") or "Claude"
+                    text = ev.get("message", "")
+                    with lock:
+                        state["msgs"] = (state["msgs"] + [(sender, text)])[-20:]
+                        state["unread"] += 1
+                    show_banner(sender, text)
+                    buzz()
+        except Exception as e:
+            print("ntfy:", type(e).__name__)          # never print the URL: it holds the topic
+        time.sleep(wait)
+        wait = min(wait * 2, 60)                      # 2, 4, 8 ... 60 s between retries
 
 # ---------- screens ----------
 def header(d, title):
@@ -740,6 +788,7 @@ mid.when_released = mid_released
 display.init()
 threading.Thread(target=sensor_thread, daemon=True).start()
 threading.Thread(target=mesh_thread, daemon=True).start()
+threading.Thread(target=ntfy_thread, daemon=True).start()
 try:
     while True:
         img = Image.new("RGB", (W, H), (0, 0, 0))
@@ -759,6 +808,11 @@ try:
         if time.monotonic() < toast["until"]:            # feedback popup
             d.rounded_rectangle((30, 194, W - 30, 224), radius=10, fill=(45, 45, 45))
             d.text((W // 2, 209), toast["text"], font=SMALL, fill=FG, anchor="mm")
+        if time.monotonic() < banner["until"]:           # notification banner
+            d.rounded_rectangle((8, 6, W - 8, 62), radius=12, fill=(30, 40, 60),
+                                outline=ACCENT, width=2)
+            d.text((20, 12), banner["title"], font=SMALL, fill=ACCENT)
+            d.text((20, 36), banner["text"][:32], font=SMALL, fill=FG)
         for i in range(len(screens)):                      # page dots
             x = W // 2 + (i - (len(screens) - 1) / 2) * 16
             d.ellipse((x - 3, 229, x + 3, 235), fill=FG if i == current else DIM)

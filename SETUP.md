@@ -76,3 +76,19 @@ Node ID stays !9eaeebf5 (it comes from the WiFi chip's MAC).
 - "caught missed RX_DONE", nothing transmitted → G0 wire (pin 16)
 - `Input/output error` on every command → SD card not fully seated
 - Serial "Permission denied" / "No GNSS Module" → login console on ttyAMA0 (step 5)
+
+## 10. Passwordless sudo, limited to exactly what the app needs
+`/etc/sudoers.d/tingywatch-shutdown` lets the app run `/usr/sbin/shutdown` (MID held 3 s).
+`/etc/sudoers.d/tingywatch-service` lets the Mac's `deploy.sh` restart the app:
+```
+sofialoby ALL=(root) NOPASSWD: /usr/bin/systemctl restart tingywatch, /usr/bin/systemctl stop tingywatch, /usr/bin/systemctl start tingywatch
+```
+Install with `sudo visudo -f /etc/sudoers.d/tingywatch-service` (visudo checks the syntax,
+so a typo can't lock you out of sudo).
+
+## 11. Notifications from the Mac (ntfy.sh)
+The watch listens on a secret ntfy topic stored in `~/tingywatch/data/ntfy_topic` (chmod 600, gitignored).
+It must contain the same topic as `~/.tingy_topic` on the Mac. To copy it over from the Mac:
+`ssh sofialoby@tingywatch.local 'umask 077; cat > ~/tingywatch/data/ntfy_topic' < ~/.tingy_topic`
+Mac side: `mac/tingy_notify.py` is registered as a Claude Code `Stop` hook and a `Notification`
+hook (matcher `permission_prompt`) in `~/.claude/settings.json`, and `tingy "msg"` in `~/.zshrc` calls it.
