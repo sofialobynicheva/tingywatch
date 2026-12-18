@@ -19,6 +19,7 @@ def font(size):
         return ImageFont.load_default(size=size)
 
 BIG, MED, SMALL = font(64), font(26), font(18)
+TINY = font(14)
 
 # ---------- shared state: threads write it, screens read it ----------
 state = {"temp": None, "hum": None, "pres": None, "heading": None, "trend": None,
@@ -309,39 +310,95 @@ def wrap(text, fnt, width):
         lines.append("")                      # blank line between paragraphs
     return lines
 
+KEYS = [list("ABCDEFGHIJ"), list("KLMNOPQRST"), list("UVWXYZ0123"),
+        ["4", "5", "6", "7", "8", "9", "spc", "del", "go", "esc"]]
+
 class Wiki:
     def __init__(self):
         self.zim = None
-        self.mode = "topics"                  # topics -> articles -> reading
+        self.mode = "topics"       # topics/articles/keyboard/results/reading
         self.sel, self.top = 0, 0
         self.topic, self.title, self.lines = None, "", []
+        self.query, self.kr, self.kc, self.results = "", 0, 0, []
+        self.back = "articles"     # where MID goes back to from an article
         self.loading = False
+
+    def wants_lr(self):
+        return self.mode == "keyboard"   # keyboard takes over left/right
+
+    def archive(self):
+        if self.zim is None:
+            from libzim.reader import Archive
+            self.zim = Archive(WIKI_FILE)
+        return self.zim
+
+    def search(self, q, n=20):
+        from libzim.search import Query, Searcher
+        hits = Searcher(self.archive()).search(Query().set_query(q)).get_results(0, n)
+        return [(h.title, h.path) for h in hits]
+
+    def find(self, title):
+        try:
+            return self.archive().get_entry_by_title(title)   # binary search on sorted titles
+        except Exception:
+            hits = self.search(title, 10)
+            if not hits:
+                return None
+            t, p = next((h for h in hits if h[0].lower() == title.lower()), hits[0])
+            return self.archive().get_entry_by_path(p)
 
     def items(self):
         if self.mode == "topics":
-            return list(TOPICS) + ["Search... (soon)"]
+            return list(TOPICS) + ["Search..."]
+        if self.mode == "results":
+            return ["< back"] + [t for t, _ in self.results]
         return ["< back"] + TOPICS[self.topic]
 
+    # ---------- drawing ----------
     def draw(self, d, s):
+        if self.loading:
+            header(d, "Wiki")
+            d.text((W // 2, 100), "loading...", font=MED, fill=DIM, anchor="ma")
+            return
         if self.mode == "reading":
             header(d, self.title[:24])
             for i, line in enumerate(self.lines[self.top:self.top + 8]):
                 d.text((10, 36 + i * 21), line, font=SMALL, fill=FG)
             footer(d, "UP/DOWN scroll, MID back")
             return
-        header(d, "Wiki" if self.mode == "topics" else self.topic)
-        if self.loading:
-            d.text((W // 2, 100), "loading...", font=MED, fill=DIM, anchor="ma")
+        if self.mode == "keyboard":
+            self.draw_keyboard(d)
             return
+        title = {"topics": "Wiki", "articles": self.topic,
+                 "results": "results: " + self.query}[self.mode]
+        header(d, title[:26])
+        if self.mode == "results" and not self.results:
+            d.text((W // 2, 100), "no results", font=MED, fill=DIM, anchor="ma")
         items = self.items()
-        start = max(0, self.sel - 5)          # scroll the list so the selection stays visible
+        start = max(0, self.sel - 5)
         for i, name in enumerate(items[start:start + 7]):
             idx, y = start + i, 36 + i * 24
             if idx == self.sel:
                 d.rounded_rectangle((6, y - 2, W - 6, y + 21), radius=5, fill=(40, 40, 40))
-            d.text((14, y), name, font=SMALL, fill=ACCENT if idx == self.sel else FG)
+            d.text((14, y), name[:30], font=SMALL, fill=ACCENT if idx == self.sel else FG)
         footer(d, "UP/DOWN pick, MID open")
 
+    def draw_keyboard(self, d):
+        header(d, "Search")
+        d.rounded_rectangle((10, 34, W - 10, 64), radius=6, outline=DIM)
+        d.text((18, 49), self.query[-24:] + "_", font=SMALL, fill=FG, anchor="lm")
+        kw, kh = (W - 20) / 10, 28
+        for r, row in enumerate(KEYS):
+            for c, key in enumerate(row):
+                x0, y0 = 10 + c * kw, 74 + r * kh
+                on = (r, c) == (self.kr, self.kc)
+                d.rounded_rectangle((x0 + 1, y0 + 1, x0 + kw - 1, y0 + kh - 1), radius=4,
+                                    fill=ACCENT if on else (35, 35, 35))
+                d.text((x0 + kw / 2, y0 + kh / 2), key, font=SMALL if len(key) == 1 else TINY,
+                       fill=(0, 0, 0) if on else FG, anchor="mm")
+        footer(d, "MID types the key, go = search")
+
+    # ---------- buttons ----------
     def press(self, btn):
         if self.loading:
             return
@@ -351,7 +408,10 @@ class Wiki:
             elif btn == "down":
                 self.top = min(max(0, len(self.lines) - 8), self.top + 6)
             elif btn == "mid":
-                self.mode = "articles"
+                self.mode = self.back
+            return
+        if self.mode == "keyboard":
+            self.press_key(btn)
             return
         n = len(self.items())
         if btn == "up":
@@ -361,34 +421,64 @@ class Wiki:
         elif btn == "mid":
             choice = self.items()[self.sel]
             if self.mode == "topics":
-                if choice.startswith("Search"):
-                    show_toast("keyboard coming next")
+                if choice == "Search...":
+                    self.mode, self.kr, self.kc = "keyboard", 0, 0
                 else:
                     self.topic, self.mode, self.sel = choice, "articles", 0
-            elif choice == "< back":
-                self.mode, self.sel = "topics", list(TOPICS).index(self.topic)
+            elif self.sel == 0:                      # "< back"
+                if self.mode == "results":
+                    self.mode = "keyboard"
+                else:
+                    self.mode, self.sel = "topics", list(TOPICS).index(self.topic)
+            elif self.mode == "results":
+                path = self.results[self.sel - 1][1]
+                self.open(lambda: self.archive().get_entry_by_path(path), back="results")
             else:
-                self.open_article(choice)
+                self.open(lambda: self.find(choice), back="articles")
 
-    def find(self, title):
-        from libzim.reader import Archive
-        from libzim.search import Query, Searcher
-        if self.zim is None:
-            self.zim = Archive(WIKI_FILE)
-        try:
-            return self.zim.get_entry_by_title(title)     # fast: binary search on sorted titles
-        except Exception:
-            hits = list(Searcher(self.zim).search(Query().set_query(title)).get_results(0, 10))
-            if not hits:
-                return None
-            hit = next((h for h in hits if h.title.lower() == title.lower()), hits[0])
-            return self.zim.get_entry_by_path(hit.path)
+    def press_key(self, btn):
+        if btn == "up":
+            self.kr = (self.kr - 1) % len(KEYS)
+        elif btn == "down":
+            self.kr = (self.kr + 1) % len(KEYS)
+        elif btn == "left":
+            self.kc = (self.kc - 1) % 10
+        elif btn == "right":
+            self.kc = (self.kc + 1) % 10
+        elif btn == "mid":
+            key = KEYS[self.kr][self.kc]
+            if key == "spc":
+                self.query += " "
+            elif key == "del":
+                self.query = self.query[:-1]
+            elif key == "esc":
+                self.mode, self.sel = "topics", len(TOPICS)
+            elif key == "go":
+                self.run_search()
+            else:
+                self.query += key.lower()
 
-    def open_article(self, title):
+    def run_search(self):
+        if not self.query.strip():
+            show_toast("type something first")
+            return
         self.loading = True
         redraw.set()
         try:
-            entry = self.find(title)
+            self.results = self.search(self.query)
+            self.mode, self.sel = "results", (1 if self.results else 0)
+        except Exception as e:
+            print("search error:", e)
+            show_toast("search error")
+        finally:
+            self.loading = False
+            redraw.set()
+
+    def open(self, get_entry, back):
+        self.loading = True
+        redraw.set()
+        try:
+            entry = get_entry()
             if entry is None:
                 show_toast("not found")
                 return
@@ -397,7 +487,7 @@ class Wiki:
             html = bytes(entry.get_item().content).decode("utf-8", "replace")
             self.title = entry.title
             self.lines = wrap(html_to_text(html), SMALL, W - 20)
-            self.top, self.mode = 0, "reading"
+            self.top, self.mode, self.back = 0, "reading", back
         except Exception as e:
             print("wiki error:", e)
             show_toast("wiki error")
@@ -420,13 +510,20 @@ def press(btn):
         print("button error:", e)
     redraw.set()
 
+def side(btn, step):
+    """Left/right: go to the screen if it wants them (keyboard), otherwise switch screens."""
+    if getattr(screens[current], "wants_lr", lambda: False)():
+        press(btn)
+    else:
+        move(step)
+
 btns = []
 for pin, name in {5: "up", 6: "down", 12: "left", 26: "right"}.items():
     b = Button(pin, bounce_time=0.05)
     if name == "left":
-        b.when_pressed = lambda: move(-1)
+        b.when_pressed = lambda: side("left", -1)
     elif name == "right":
-        b.when_pressed = lambda: move(1)
+        b.when_pressed = lambda: side("right", 1)
     else:
         b.when_pressed = lambda n=name: press(n)
     btns.append(b)
