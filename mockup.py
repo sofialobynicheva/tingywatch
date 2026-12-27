@@ -62,7 +62,16 @@ screen("face_storm_lowbatt", lambda i, d: ui.draw_face(i, d, dict(S, storm=True,
                                                       latest=("TW2", "bring the water filter")))
 screen("app_grid", lambda i, d: ui.draw_grid(i, d, S, 0))
 screen("app_grid_settings", lambda i, d: ui.draw_grid(i, d, S, 4))
-screen("settings", lambda i, d: ui.draw_settings(i, d, [("wifi", "WiFi", "Home")], 0))
+screen("settings", lambda i, d: ui.draw_settings(i, d, [("wifi", "WiFi", "Home"), ("bluetooth", "Bluetooth", "iPhone")], 1))
+screen("bt_none", lambda i, d: ui.draw_bluetooth(i, d, None, None, [("phone", "Pair a phone")], 0))
+screen("bt_connected", lambda i, d: ui.draw_bluetooth(i, d, "iPhone", "connected",
+                                                      [("phone", "Pair a different phone"), ("trash", "Forget iPhone")], 1))
+screen("bt_away", lambda i, d: ui.draw_bluetooth(i, d, "iPhone", "paired",
+                                                 [("phone", "Pair a different phone"), ("trash", "Forget iPhone")], 0))
+screen("pair_waiting", lambda i, d: ui.draw_pairing(i, d, "waiting", left=104))
+screen("pair_confirm", lambda i, d: ui.draw_pairing(i, d, "confirm", 482913, "iPhone", left=88))
+screen("pair_done", lambda i, d: ui.draw_pairing(i, d, "paired", phone="iPhone"))
+screen("face_bt", lambda i, d: ui.draw_face(i, d, dict(S, unread=0, wifi="Home", bt="connected"), now_playing=SONG[:2]))
 screen("wifi", lambda i, d: ui.draw_wifi(i, d, ("Home", 82), NETS[1:], 0))
 screen("wifi_scanning", lambda i, d: ui.draw_wifi(i, d, None, [], 0, scanning=True))
 screen("wifi_none_found", lambda i, d: ui.draw_wifi(i, d, None, [], 0))
@@ -90,6 +99,7 @@ screen("wiki_reader", lambda i, d: ui.draw_reader(i, d, "Ohm's law", ui.wrap(ART
 screen("music", lambda i, d: ui.draw_music(i, d, SONG, True, 83, 337))
 screen("music_volume", lambda i, d: ui.draw_music(i, d, SONG, False, 83, 337, volume=60, vol_mode=True))
 screen("music_empty", lambda i, d: ui.draw_music(i, d))
+screen("music_idle", lambda i, d: ui.draw_music(i, d, phone="connected"))
 screen("boot_selftest", lambda i, d: ui.draw_boot(i, d, BOOT, done=True))
 screen("notification", lambda i, d: ui.draw_face(i, d, dict(S, unread=0)),
        popup=lambda i, d: ui.draw_banner(i, d, "Claude", "tingywatch: done"))

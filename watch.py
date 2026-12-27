@@ -8,7 +8,7 @@ import itertools, json, math, os, socket, subprocess, sys, threading, time
 from collections import deque
 from PIL import Image, ImageDraw
 from gpiozero import Button
-import display, ui, wifi
+import bt, display, ui, wifi
 
 # Under systemd, stdout is a pipe, so Python buffers prints in 8 KB blocks and log lines
 # show up minutes late (or never). Line buffering sends each line to the journal right away.
@@ -25,6 +25,9 @@ IDLE_SECS = 60                  # no input this long: go back to the face
 state = {"temp": None, "hum": None, "pres": None, "heading": None, "trend": None,
          "fix": False, "sats": 0, "lat": None, "lon": None, "mesh": "connecting", "batt": None,
          "wifi": None,                  # name of the WiFi network we're on, or None
+         # Bluetooth (bt.py fills these): "connected"/"paired"/None, the phone's name,
+         # now playing (dict or None), pairing progress, and whether the adapter is up
+         "bt": None, "phone": None, "music": None, "pair": {"state": None}, "bt_up": False,
          "convos": {"mesh": {"name": "#tingy", "msgs": (), "unread": 0, "seq": 0, "read_only": False},
                     "claude": {"name": "Claude", "msgs": (), "unread": 0, "seq": 0, "read_only": True}}}
 lock = threading.Lock()
@@ -32,6 +35,14 @@ redraw = threading.Event()      # set this to wake the main loop immediately
 iface = None
 toast = {"text": "", "until": 0.0}
 banner = {"title": "", "text": "", "until": 0.0}
+
+def bt_changed(snap):
+    """bt.py calls this (from its own thread) when something to show changed."""
+    with lock:
+        state.update(snap)
+    redraw.set()
+
+phone = bt.Bluetooth(bt_changed)
 
 def show_toast(text):
     toast["text"], toast["until"] = text, time.monotonic() + 1.5
@@ -315,7 +326,9 @@ def newest_unread(s):
 class Face:
     def draw(self, img, d, s):
         u = newest_unread(s)
-        ui.draw_face(img, d, dict(s, storm=storm(s["trend"])), now_playing=None,
+        m = s["music"]
+        ui.draw_face(img, d, dict(s, storm=storm(s["trend"])),
+                     now_playing=(m["title"], m["artist"]) if m and m["title"] else None,
                      latest=u and (u[1], u[2]))
     def press(self, btn):
         if btn == "mid":
@@ -433,11 +446,47 @@ class ReplyPicker:
             show_toast("Send failed")
 
 class Music:
-    """Empty until Bluetooth (step 7, Apple Media Service) gives it something to show."""
+    """Now playing on the iPhone (Apple Media Service, bt.py). MID play/pause, UP previous,
+    DOWN next, RIGHT volume (then UP/DOWN, and LEFT/RIGHT/MID to leave volume)."""
     stays = True                                     # idle timeout leaves it open
+    def __init__(self):
+        self.vol_mode = False
+
+    def tick(self):
+        """Part of the redraw key: the whole second we're at, so the progress bar and
+        times move once a second while playing (and not at all when paused)."""
+        with lock:
+            m = state["music"]
+        return int(phone.position(m)) if m and m["playing"] else None
+
     def draw(self, img, d, s):
-        ui.draw_music(img, d)
+        m = s["music"]
+        if not (m and m["title"]):
+            self.vol_mode = False
+            ui.draw_music(img, d, phone=s["bt"])
+            return
+        ui.draw_music(img, d, (m["title"], m["artist"], m["album"]), m["playing"],
+                      phone.position(m), m["dur"], volume=m["volume"], vol_mode=self.vol_mode, phone=s["bt"])
+
     def press(self, btn):
+        with lock:
+            m = state["music"]
+        if not (m and m["title"]):
+            return btn != "left"
+        if self.vol_mode:
+            if btn in ("up", "down"):
+                phone.command("vol_up" if btn == "up" else "vol_down")
+            else:
+                self.vol_mode = False                # LEFT, RIGHT or MID: back to the controls
+            return True
+        if btn == "mid":
+            phone.command("toggle")
+        elif btn == "up":
+            phone.command("prev")
+        elif btn == "down":
+            phone.command("next")
+        elif btn == "right":
+            self.vol_mode = True
         return btn != "left"
 
 class Compass:
@@ -504,11 +553,73 @@ class Settings:
     def __init__(self):
         self.sel = 0
     def draw(self, img, d, s):
-        ui.draw_settings(img, d, [("wifi", "WiFi", s["wifi"] or "Not connected")], self.sel)
+        bt_value = s["phone"] if s["phone"] else ("Not paired" if s["bt_up"] else "Off")
+        ui.draw_settings(img, d, [("wifi", "WiFi", s["wifi"] or "Not connected"),
+                                  ("bluetooth", "Bluetooth", bt_value)], self.sel)
     def press(self, btn):
-        if btn == "mid":
-            push(WifiScreen())
+        if btn == "up":
+            self.sel = max(0, self.sel - 1)
+        elif btn == "down":
+            self.sel = min(1, self.sel + 1)
+        elif btn == "mid":
+            push(WifiScreen() if self.sel == 0 else BluetoothScreen())
         return btn != "left"
+
+# ---------- settings: Bluetooth ----------
+class BluetoothScreen:
+    """The paired phone (if any), then: pair a phone / forget it."""
+    def __init__(self):
+        self.sel = 0
+    def options(self, s):
+        if s["phone"]:
+            return [("phone", "Pair a different phone"), ("trash", "Forget this phone")]
+        return [("phone", "Pair a phone")]
+    def draw(self, img, d, s):
+        opts = self.options(s)
+        self.sel = min(self.sel, len(opts) - 1)
+        ui.draw_bluetooth(img, d, s["phone"], s["bt"], opts, self.sel)
+    def press(self, btn):
+        with lock:
+            s = dict(state)
+        n = len(self.options(s))
+        if btn == "up":
+            self.sel = max(0, self.sel - 1)
+        elif btn == "down":
+            self.sel = min(n - 1, self.sel + 1)
+        elif btn == "mid":
+            if not s["bt_up"]:
+                show_toast("Bluetooth isn't ready")
+            elif self.sel == 0:
+                phone.start_pairing()
+                push(PairScreen())
+            else:
+                phone.forget()
+                show_toast("Phone forgotten")
+        return btn != "left"
+
+class PairScreen:
+    """Pair mode (2 minutes): wait for the iPhone, then show the 6-digit code to compare.
+    MID = the codes match. LEFT = no / cancel. Leaving turns pair mode off."""
+    stays = True
+    def tick(self):
+        with lock:
+            p = state["pair"]
+        return int(p.get("until", 0) - time.monotonic()) if p["state"] in ("waiting", "confirm") else None
+    def draw(self, img, d, s):
+        p = s["pair"]
+        st = p["state"] or "failed"                  # None here = pair mode ran out
+        left = max(0, int(p["until"] - time.monotonic())) if st in ("waiting", "confirm") else None
+        ui.draw_pairing(img, d, st, p.get("passkey"), p.get("phone") or "", left)
+    def press(self, btn):
+        with lock:
+            st = state["pair"]["state"]
+        if st == "confirm" and btn in ("mid", "left"):
+            phone.answer(btn == "mid")
+            return True
+        if btn == "left":
+            phone.stop_pairing()
+            return False
+        return True
 
 class WifiScreen:
     """The network you're on (sel = -1), then networks in range (sel 0..), strongest first.
@@ -1061,6 +1172,11 @@ def check_wifi():
     with socket.create_connection(("ntfy.sh", 443), timeout=3):
         return True, "online"
 
+def check_bluetooth():
+    if not os.path.exists("/sys/class/bluetooth/hci0"):
+        return False, "no adapter (miniuart-bt in config.txt?)"
+    return True, "adapter on"
+
 def boot_selftest():
     """Run each check and redraw after each one, so you watch it go down the list."""
     booting.set()
@@ -1077,7 +1193,8 @@ def boot_selftest():
               ("GPS", lambda: check_gps(i2c) if i2c else (False, "I2C unavailable")),
               ("Mesh", check_mesh),
               ("Library", check_library),
-              ("WiFi", check_wifi)]
+              ("WiFi", check_wifi),
+              ("Bluetooth", check_bluetooth)]
     try:
         import board
         i2c = board.I2C()
@@ -1114,6 +1231,7 @@ def boot_selftest():
 # ---------- main loop ----------
 display.init()
 library.start()                   # opens the packs while the self-test runs
+phone.start()                     # Bluetooth: reconnects to a paired iPhone on its own
 push(Face())
 boot_selftest()
 threading.Thread(target=sensor_thread, daemon=True).start()
@@ -1155,7 +1273,8 @@ def screen_key(snapshot):
     if s["heading"] is not None:
         s["heading"] = round(s["heading"])
     now = time.monotonic()
-    return (len(stack), id(stack[-1]), tuple(sorted((k, repr(v)) for k, v in s.items())),
+    return (len(stack), id(stack[-1]), getattr(stack[-1], "tick", lambda: None)(),
+            tuple(sorted((k, repr(v)) for k, v in s.items())),
             time.strftime("%H:%M"), now < toast["until"] and toast["text"],
             now < banner["until"] and banner["text"])
 

@@ -18,9 +18,14 @@ Serial port: login shell NO, serial hardware YES.
 ## 4. /boot/firmware/config.txt (add at the end)
 ```
 dtoverlay=spi1-1cs
-dtoverlay=disable-bt
+dtoverlay=miniuart-bt
+core_freq=400
+core_freq_min=400
 ```
-Make sure `dtoverlay=vc4-kms-v3d` is still there.
+Make sure `dtoverlay=vc4-kms-v3d` is still there. `miniuart-bt` keeps the good UART
+(`/dev/ttyAMA0`) for the GPS and gives Bluetooth the mini UART, whose speed comes from the
+core clock, so the clock is locked (400 MHz also keeps the display's SPI at exactly 40 MHz).
+Bluetooth is set up in step 14. (Before Dec 17 this was `dtoverlay=disable-bt`.)
 
 ## 5. Free the serial port for the GPS (/dev/ttyAMA0, pins 8/10)
 ```
@@ -121,3 +126,19 @@ nmcli general permissions | grep -E "wifi.scan|network-control|modify.system"   
 polkit reloads rules by itself. Passwords for new networks go to NetworkManager over D-Bus
 (not on a command line) and are stored root-only in `/etc/NetworkManager/system-connections/`.
 The Pi Zero 2 W only sees 2.4 GHz networks (iPhone hotspot: Maximize Compatibility).
+
+## 14. Bluetooth: iPhone music controls (Apple Media Service)
+Needs step 4's `miniuart-bt` + `core_freq_min=400`. Then:
+```
+sudo apt install -y pi-bluetooth        # Raspberry Pi's helper that brings up the BT chip
+sudo reboot
+bluetoothctl show | grep -E "Powered|Roles"   # Powered: yes, roles central + peripheral
+vcgencmd measure_clock core                    # 400000000, also when idle
+```
+No permission rule needed: BlueZ's D-Bus policy (`/usr/share/dbus-1/system.d/bluetooth.conf`)
+lets normal users talk to it. `bt.py` (in the app) advertises as TingyWatch, pairs only in
+pair mode with numeric comparison, and subscribes to the phone's AMS. Pair from the watch:
+Settings > Bluetooth > Pair a phone, then iPhone Settings > Bluetooth > TingyWatch (under
+Other Devices); check the 6-digit codes match, tap Pair on the phone and MID on the watch.
+Pairing keys are kept by BlueZ in `/var/lib/bluetooth/` (root only).
+Rollback: `sudo cp /boot/firmware/config.txt.before-bt /boot/firmware/config.txt && sudo reboot`.

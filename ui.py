@@ -156,6 +156,7 @@ ICONS = {
     "headphones": 0xEABD, "send": 0xEB1E, "map": 0xEAE0,
     "settings": 0xEB20, "lock": 0xEAE2, "eye": 0xEA9A, "eye_off": 0xECF0, "shift": 0xEDDD,
     "caps": 0xEFEF, "refresh": 0xEB13, "trash": 0xEB41, "connected": 0xEA67,
+    "bluetooth": 0xEA37, "bt_connected": 0xECEA, "bt_off": 0xECEB, "phone": 0xEA8A,
 }
 
 @lru_cache(256)
@@ -255,6 +256,8 @@ def draw_face(img, d, s, now_playing=None, latest=None):
     """now_playing: (song, artist) or None. latest: (sender, text) of the newest unread, or None."""
     x = battery_dots(img, d, W - 16, 16, s.get("batt"))
     icon(img, (x - 16, 16), "wifi" if s.get("wifi") else "wifi_off", 16, WHITE if s.get("wifi") else DARK)
+    if s.get("bt"):                                   # a phone is paired: white when it's connected
+        icon(img, (x - 38, 16), "bluetooth", 16, WHITE if s["bt"] == "connected" else DARK)
     matrix(img, (14, 30), time.strftime("%H:%M"), pitch=9)
     txt(d, (17, 102), time.strftime("%A, %-d %B"), 17, "Medium", GRAY)
     # lower half: two lines with small icons
@@ -498,13 +501,19 @@ def draw_reader(img, d, heading, lines, top, per_page=8):
 def fmt_time(t):
     return f"{int(t) // 60}:{int(t) % 60:02d}"
 
-def draw_music(img, d, track=None, playing=False, pos=0, dur=0, volume=None, vol_mode=False):
-    """track: (title, artist, album) or None when no phone is connected."""
+def draw_music(img, d, track=None, playing=False, pos=0, dur=0, volume=None, vol_mode=False, phone=None):
+    """track: (title, artist, album) or None. phone: None (not paired), "paired" or "connected"."""
     title(img, d, "Music")
     if not track:
-        icon(img, (W // 2, 96), "headphones", 46, DARK)
-        txt(d, (W // 2, 132), "Nothing playing", 17, "SemiBold", WHITE, "m")
-        txt(d, (W // 2, 156), "Connect your iPhone over Bluetooth", 14, "Regular", GRAY, "m")
+        if phone == "connected":
+            icon(img, (W // 2, 96), "headphones", 46, GRAY)
+            txt(d, (W // 2, 132), "Nothing playing", 17, "SemiBold", WHITE, "m")
+            txt(d, (W // 2, 156), "Play something on your iPhone", 14, "Regular", GRAY, "m")
+        else:
+            icon(img, (W // 2, 96), "bt_off", 46, DARK)
+            txt(d, (W // 2, 132), "iPhone not connected", 17, "SemiBold", WHITE, "m")
+            txt(d, (W // 2, 156), "Settings → Bluetooth to pair" if phone is None
+                else "Turn on Bluetooth on your iPhone", 14, "Regular", GRAY, "m")
         hint(d, "◂ back")
         return
     song, artist, album = track
@@ -662,6 +671,54 @@ def draw_connecting(img, d, ssid, state, detail=""):
     if detail:
         txt(d, (W // 2, 170), fit(detail, font(13), W - 40), 13, "Regular", GRAY, "m")
     if state != "connecting":
+        hint(d, "◂ back")
+
+# ---------- settings: Bluetooth ----------
+def draw_bluetooth(img, d, phone, state, options, sel):
+    """phone: the paired phone's name or None. state: "connected" / "paired".
+    options: [(icon, label)] below it."""
+    title(img, d, "Bluetooth")
+    if phone:
+        on = state == "connected"
+        icon(img, (26, 58), "bt_connected" if on else "bluetooth", 20, WHITE if on else GRAY)
+        txt(d, (46, 48), fit(phone, font(17, "SemiBold"), W - 70), 17, "SemiBold", WHITE)
+        txt(d, (46, 69), "Connected" if on else "Paired, not in range", 13, "Medium", GRAY)
+    else:
+        icon(img, (26, 58), "bt_off", 20, DARK)
+        txt(d, (46, 49), "No phone paired", 17, "Medium", GRAY)
+    d.line((16, 94, W - 16, 94), fill=FAINT)
+    for i, (ic, label) in enumerate(options):
+        y, on = 106 + i * 36, i == sel
+        icon(img, (26, y + 11), ic, 20, WHITE if on else DARK)
+        txt(d, (46, y), label, 17, "SemiBold" if on else "Medium", WHITE if on else DARK)
+    hint(d, "◂ back     ▴▾ choose     MID ok")
+
+def draw_pairing(img, d, state, passkey=None, phone="", left=None):
+    """state: "waiting" (pair mode on), "confirm" (passkey shown), "paired", "failed".
+    left: seconds of pair mode left, shown top-right."""
+    title(img, d, "Pair a phone", f"{left // 60}:{left % 60:02d}" if left is not None else None)
+    if state == "waiting":
+        icon(img, (W // 2, 84), "bluetooth", 40, WHITE)
+        txt(d, (W // 2, 116), "Waiting for your iPhone", 17, "SemiBold", WHITE, "m")
+        txt(d, (W // 2, 142), "On the iPhone: Settings → Bluetooth,", 14, "Regular", GRAY, "m")
+        txt(d, (W // 2, 161), "then tap TingyWatch under Other Devices", 14, "Regular", GRAY, "m")
+        hint(d, "◂ cancel")
+    elif state == "confirm":
+        txt(d, (W // 2, 50), fit(f"Pair with {phone}?" if phone else "Pair with this iPhone?",
+                                 font(16, "SemiBold"), W - 32), 16, "SemiBold", WHITE, "m")
+        code = f"{passkey:06d}"
+        pitch = 6
+        wd = matrix_width(code, pitch)
+        matrix(img, ((W - wd) // 2, 82), code, pitch)
+        txt(d, (W // 2, 134), "Same code on your iPhone?", 15, "Medium", GRAY, "m")
+        txt(d, (W // 2, 154), "Tap Pair there, then MID here.", 14, "Regular", GRAY, "m")
+        hint(d, "◂ no, cancel     MID yes, pair")
+    else:
+        ok = state == "paired"
+        icon(img, (W // 2, 90), "check" if ok else "x", 40, WHITE if ok else GRAY)
+        txt(d, (W // 2, 122), "Paired" if ok else "Pairing failed", 18, "SemiBold", WHITE, "m")
+        txt(d, (W // 2, 148), fit(phone if ok else "Codes didn't match, or it was cancelled",
+                                  font(14, "Medium"), W - 40), 14, "Medium", GRAY, "m")
         hint(d, "◂ back")
 
 # ---------- keyboard layouts ----------
