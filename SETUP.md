@@ -42,7 +42,7 @@ Make an SSH key (`ssh-keygen -t ed25519`), add `~/.ssh/id_ed25519.pub` to GitHub
 ```
 git clone git@github.com:sofialobynicheva/tingywatch.git && cd tingywatch
 python3 -m venv --system-site-packages venv
-venv/bin/pip install adafruit-blinka adafruit-circuitpython-bme280 adafruit-circuitpython-lsm303-accel adafruit-circuitpython-lis2mdl adafruit-circuitpython-gps
+venv/bin/pip install adafruit-blinka adafruit-circuitpython-bme280 adafruit-circuitpython-lsm303-accel adafruit-circuitpython-lis2mdl adafruit-circuitpython-gps adafruit-circuitpython-max1704x
 ```
 
 ## 7. meshtasticd
@@ -72,7 +72,7 @@ Node ID stays !9eaeebf5 (it comes from the WiFi chip's MAC).
 ## 9. Health checks
 - `ls /dev/spidev*` → spidev0.0 and spidev1.0
 - `venv/bin/python radio_test.py` → RegVersion 0x12
-- `i2cdetect -y 1` → 10, 19, 1e, 77
+- `i2cdetect -y 1` → 10, 19, 1e, 36, 77 (36 = fuel gauge, only there with the battery connected)
 - `i2cget -y 1 0x77 0xD0` → 0x60
 - `sudo journalctl -u meshtasticd -b | grep -i -E "rf95|gps"` → RF95 init success, no "No GNSS Module"
 
@@ -84,7 +84,7 @@ Node ID stays !9eaeebf5 (it comes from the WiFi chip's MAC).
 - Serial "Permission denied" / "No GNSS Module" → login console on ttyAMA0 (step 5)
 
 ## 10. Passwordless sudo, limited to exactly what the app needs
-`/etc/sudoers.d/tingywatch-shutdown` lets the app run `/usr/sbin/shutdown` (MID held 3 s).
+`/etc/sudoers.d/tingywatch-shutdown` lets the app run `/usr/sbin/shutdown` (MID held 3 s, or low battery).
 `/etc/sudoers.d/tingywatch-service` lets the Mac's `deploy.sh` restart the app:
 ```
 sofialoby ALL=(root) NOPASSWD: /usr/bin/systemctl restart tingywatch, /usr/bin/systemctl stop tingywatch, /usr/bin/systemctl start tingywatch

@@ -167,6 +167,53 @@ def bearing(lat1, lon1, lat2, lon2):
 def fmt_dist(m):
     return f"{m:.0f} m" if m < 1000 else f"{m / 1000:.2f} km"
 
+# ---------- battery (MAX17048 fuel gauge) ----------
+BATT_EVERY = 10       # seconds between readings
+BATT_LOW_PCT = 5      # % : shut down at or below this...
+BATT_DRAIN = -1.0     # %/hour : ...but only if the charge is really going down
+BATT_FLOOR_V = 3.2    # volts : nearly empty whatever the % says; only charging stops this one
+BATT_CHARGING = 1.0   # %/hour : at or above this, it's charging
+BATT_JUMP_V = 0.05    # volts : a rise this big means a charger was probably just plugged in
+BATT_LOW_COUNT = 18   # low readings in a row before shutting down (18 x 10 s = 3 min)
+
+class LowBattery:
+    """Counts low readings in a row. No hardware in here, so it can be tested on the Mac."""
+    def __init__(self):
+        self.count, self.start_v = 0, 0.0
+
+    def reset(self):
+        self.count = 0
+
+    def update(self, pct, volts, rate):
+        """Add one reading (rate in %/hour, + = charging). True = time to shut down."""
+        low = (pct <= BATT_LOW_PCT and rate <= BATT_DRAIN) or \
+              (volts <= BATT_FLOOR_V and rate < BATT_CHARGING)
+        if not low:
+            self.reset()
+            return False
+        # The gauge's rate is smoothed, so it lags after plugging in, but the voltage jumps
+        # right away. Start over then, to give the rate time to catch up.
+        if self.count == 0 or volts - self.start_v >= BATT_JUMP_V:
+            self.count, self.start_v = 0, volts
+        self.count += 1
+        return self.count >= BATT_LOW_COUNT
+
+def open_gauge(i2c):
+    """The fuel gauge, or None if it (or its library) is missing."""
+    try:
+        import adafruit_max1704x
+        return adafruit_max1704x.MAX17048(i2c)
+    except Exception as e:
+        print("battery: no fuel gauge:", type(e).__name__, e)
+        return None
+
+def read_gauge(gauge):
+    """(percent, volts, %/hour). Raises if the read fails or makes no sense."""
+    pct, volts, rate = gauge.cell_percent, gauge.cell_voltage, gauge.charge_rate
+    if not 2.5 <= volts <= 4.5:                        # not a LiPo voltage: a garbled read
+        raise ValueError(f"impossible voltage {volts:.2f}")
+    return min(100.0, max(0.0, pct)), volts, rate      # the gauge can go a bit over 100
+
 # ---------- background threads ----------
 def sensor_thread():
     import board, adafruit_gps, adafruit_lis2mdl, adafruit_lsm303_accel
@@ -181,9 +228,31 @@ def sensor_thread():
     # measurement and waits ~40 ms for it, which held up the compass 125 ms every second.
     bme.mode = adafruit_bme280.MODE_NORMAL
     load_history()
+    gauge = open_gauge(i2c)
+    low_batt = LowBattery()
+    last_batt = last_batt_log = -math.inf
     last_fast = last_slow = 0
     hx = hy = None
     while True:
+        # Battery first, in its own try: a broken compass can't block the low-battery
+        # shutdown, and a broken gauge can't block the compass.
+        if gauge and time.monotonic() - last_batt >= BATT_EVERY:
+            last_batt = time.monotonic()
+            try:
+                pct, volts, rate = read_gauge(gauge)
+                batt, empty = round(pct), low_batt.update(pct, volts, rate)
+                if last_batt - last_batt_log >= 60:
+                    last_batt_log = last_batt
+                    print(f"battery: {pct:.1f}% {volts:.2f} V {rate:+.1f} %/h, low count {low_batt.count}")
+            except Exception as e:
+                batt, empty = None, False
+                low_batt.reset()                       # "in a row" means no gaps
+                print("battery error:", type(e).__name__, e)
+            with lock:
+                state["batt"] = batt
+            if empty and not shutting_down:
+                print("battery: empty, shutting down")
+                safe_shutdown()
         try:
             # The GPS makes a few sentences per second, and update() parses one.
             # Read until it has nothing new (max 10) 5 times a second, instead of
@@ -1086,13 +1155,18 @@ def mid_pressed():
     mark_press()
     redraw.set()                      # show the press NOW, even though we act on release
 
-def mid_held():
-    global mid_was_held, shutting_down
-    mid_was_held = True
+def safe_shutdown():
+    """Goodbye screen, then power off. Used by the MID hold and the low-battery check."""
+    global shutting_down
     shutting_down = True
     redraw.set()
     time.sleep(1.5)                   # let the main loop draw the goodbye screen
     subprocess.run(["sudo", "shutdown", "-h", "now"])
+
+def mid_held():
+    global mid_was_held
+    mid_was_held = True
+    safe_shutdown()
 
 def mid_released():
     global mid_was_held, mid_down_at
